@@ -570,6 +570,7 @@ class SessionPortForwardingPanel(Gtk.Box):
 
         self._count_badge = Gtk.Label(label="0")
         self._count_badge.add_css_class("session-tools-badge")
+        self._count_badge.set_valign(Gtk.Align.CENTER)
         self._count_badge.set_visible(False)
         header.append(self._count_badge)
 

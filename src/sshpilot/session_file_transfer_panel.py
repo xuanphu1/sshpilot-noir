@@ -585,6 +585,7 @@ class SessionFileTransferPanel(Gtk.Box):
 
         self._active_badge = Gtk.Label(label="0")
         self._active_badge.add_css_class("session-tools-badge")
+        self._active_badge.set_valign(Gtk.Align.CENTER)
         self._active_badge.set_visible(False)
         header.append(self._active_badge)
 
