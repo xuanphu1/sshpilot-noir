@@ -124,6 +124,19 @@ class ForwardServiceController:
             on_error=on_error or (lambda _exc: None),
         )
 
+    def rebind_client(self, client, bridge=None) -> None:
+        """Follow the app onto a replacement daemon transport."""
+        if client is None:
+            raise ValueError("a daemon client is required")
+        if self._closed:
+            return
+        self._unsubscribe_events()
+        self._client = client
+        if bridge is not None:
+            self._bridge = bridge
+        if self._watchers:
+            self._ensure_subscription()
+
     def close(self) -> None:
         if self._closed:
             return

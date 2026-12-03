@@ -488,6 +488,9 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         self.active_terminals: Dict[Connection, TerminalWidget] = {}  # most recent terminal per connection
         self.connection_to_terminals: Dict[Connection, List[TerminalWidget]] = {}
         self.terminal_to_connection: Dict[TerminalWidget, Connection] = {}
+        self._forward_service_controller = None
+        from .session_forwards import SessionForwardRegistry
+        self.session_forward_registry = SessionForwardRegistry()
         self.connection_rows = {}   # connection -> [row_widget, ...] (a connection may appear in several groups)
         self._sidebar_overlay = False   # overlay (covers content) vs side-by-side
         self._sidebar_density_restore_source = 0
@@ -626,6 +629,31 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         self.secrets_controller = self._build_secrets_controller()
         self._attach_secrets_interaction_presenter()
         self._settle_plugin_backend()
+        fwd_ctrl = getattr(self, "_forward_service_controller", None)
+        if fwd_ctrl is not None and hasattr(fwd_ctrl, "rebind_client"):
+            try:
+                fwd_ctrl.rebind_client(self.client, self.client_bridge)
+            except Exception:
+                logger.debug("Forward controller rebind failed", exc_info=True)
+
+    def get_forward_service_controller(self):
+        """Return the window's shared ForwardServiceController, or None if unavailable."""
+        existing = getattr(self, "_forward_service_controller", None)
+        if existing is not None:
+            return existing
+        client = getattr(self, "client", None)
+        bridge = getattr(self, "client_bridge", None)
+        if client is None or bridge is None:
+            return None
+        try:
+            from .forward_service_controller import ForwardServiceController
+
+            controller = ForwardServiceController(client, bridge)
+            self._forward_service_controller = controller
+            return controller
+        except Exception as exc:
+            logger.debug("ForwardServiceController unavailable: %s", exc)
+            return None
 
     def _settle_plugin_backend(self) -> None:
         """Release the held ``app_started`` event now that selection resolved.
@@ -1089,6 +1117,13 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
             self._group_mutation_controller = None
         self.plugin_connection_services.detach_client()
         self.connection_runtime_status.close()
+        fwd_ctrl = getattr(self, "_forward_service_controller", None)
+        if fwd_ctrl is not None:
+            try:
+                fwd_ctrl.close()
+            except Exception:
+                pass
+            self._forward_service_controller = None
         self._settle_plugin_backend()
         reason = getattr(getattr(error, 'reason', None), 'value', type(error).__name__)
         logger.error(

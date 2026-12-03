@@ -103,6 +103,22 @@ ALLOWED: frozenset[tuple[str, str, str]] = frozenset(
         # -- forwarding-rule validation / defaults ----------------------
         ("connection_dialog_port_forwarding.py", "forwards", "validate_forwarding_rule"),
         ("connection_dialog_port_forwarding.py", "forwards", "forwarding_rule_defaults"),
+        # -- runtime temporary port forwarding (pure model/validation) --
+        ("session_forwards.py", "forwards.runtime_rules", "DEFAULT_LOCAL_BIND_HOST"),
+        ("session_forwards.py", "forwards.runtime_rules", "RuntimeForwardRule"),
+        ("session_forwards.py", "forwards.runtime_rules", "RuntimeForwardStatus"),
+        ("session_forwards.py", "forwards.runtime_rules", "RuntimeForwardType"),
+        ("session_forwards.py", "forwards.runtime_rules", "find_duplicate_or_conflict"),
+        ("session_forwards.py", "forwards.runtime_rules", "new_runtime_rule_id"),
+        ("session_forwards.py", "forwards.runtime_rules", "probe_local_port_available"),
+        ("session_forwards.py", "forwards.runtime_rules", "validate_runtime_forward_input"),
+        ("session_forward_panel.py", "forwards.runtime_rules", "DEFAULT_LOCAL_BIND_HOST"),
+        ("session_forward_panel.py", "forwards.runtime_rules", "DEFAULT_REMOTE_DEST_HOST"),
+        ("session_forward_panel.py", "forwards.runtime_rules", "RuntimeForwardRule"),
+        ("session_forward_panel.py", "forwards.runtime_rules", "RuntimeForwardStatus"),
+        ("session_forward_panel.py", "forwards.runtime_rules", "RuntimeForwardType"),
+        ("session_forward_panel.py", "forwards.runtime_rules", "format_forward_visualization"),
+        ("session_forward_panel.py", "forwards.runtime_rules", "is_exposed_bind_host"),
         # -- transfer conflict-policy mapping ---------------------------
         ("file_manager_window.py", "transfers", "OverwritePolicy"),
         ("file_manager_window.py", "transfers", "ui_conflict_response_to_policy"),
