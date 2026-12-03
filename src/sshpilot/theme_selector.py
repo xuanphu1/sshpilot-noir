@@ -30,6 +30,21 @@ box.main-menu-theme-selector checkbutton.follow {
 }
 box.main-menu-theme-selector checkbutton.light { background: #fff; }
 box.main-menu-theme-selector checkbutton.dark { background: #202020; }
+box.main-menu-theme-selector checkbutton.noir-crimson {
+  background-image: linear-gradient(
+    to right,
+    #08090C 0%,
+    #08090C 34%,
+    #F2F4F8 34%,
+    #F2F4F8 44%,
+    #C8102E 44%,
+    #C8102E 56%,
+    #F2F4F8 56%,
+    #F2F4F8 66%,
+    #08090C 66%,
+    #08090C 100%
+  );
+}
 box.main-menu-theme-selector checkbutton.theme-selector-choice radio {
   -gtk-icon-source: none;
   border: none;
@@ -64,6 +79,7 @@ def create_theme_selector() -> Gtk.Widget:
         ('default', 'follow', _('Follow System Style')),
         ('light', 'light', _('Light Style')),
         ('dark', 'dark', _('Dark Style')),
+        ('noir-crimson', 'noir-crimson', _('Noir Crimson Style')),
     ):
         button = Gtk.CheckButton()
         button.set_hexpand(True)

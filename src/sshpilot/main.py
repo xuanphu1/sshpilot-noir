@@ -509,12 +509,16 @@ class SshPilotApplication(Adw.Application):
         # the window: deferring it to an idle callback let the first frame
         # render in the system scheme and then visibly flip.
         saved_theme = getattr(self, "_saved_app_theme", "default")
-        if saved_theme in ("light", "dark"):
+        if saved_theme in ("light", "dark", "noir-crimson"):
             try:
                 Adw.StyleManager.get_default().set_color_scheme(
                     Adw.ColorScheme.FORCE_LIGHT if saved_theme == "light"
                     else Adw.ColorScheme.FORCE_DARK
                 )
+                if saved_theme == "noir-crimson":
+                    from .noir_crimson_theme import apply_noir_crimson_theme
+
+                    apply_noir_crimson_theme(True)
             except Exception as exc:  # pragma: no cover - defensive
                 logger.debug("Could not apply the saved app theme: %s", exc)
 

@@ -3554,24 +3554,48 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
     # ------------------------------------------------------------------
 
     def _apply_app_theme(self, theme: str) -> None:
-        """Apply application light/dark/system theme and persist app-theme."""
+        """Apply application light/dark/system/noir-crimson theme and persist app-theme."""
+        from .noir_crimson_theme import (
+            NOIR_CRIMSON_TERMINAL_THEME,
+            NOIR_CRIMSON_THEME_ID,
+            apply_noir_crimson_theme,
+        )
+
         theme_key = str(theme).lower()
-        if theme_key not in {'default', 'light', 'dark'}:
+        if theme_key not in {'default', 'light', 'dark', NOIR_CRIMSON_THEME_ID}:
             theme_key = 'default'
 
         style_manager = Adw.StyleManager.get_default()
         if theme_key == 'light':
             style_manager.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
+            apply_noir_crimson_theme(False)
         elif theme_key == 'dark':
             style_manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+            apply_noir_crimson_theme(False)
+        elif theme_key == NOIR_CRIMSON_THEME_ID:
+            style_manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+            apply_noir_crimson_theme(True)
+            try:
+                cur_term = str(self.config.get_setting('terminal.theme', 'default'))
+                if cur_term in {'default', 'dark', 'light'}:
+                    self.config.set_setting('terminal.theme', NOIR_CRIMSON_TERMINAL_THEME)
+            except Exception:
+                pass
         else:
             style_manager.set_color_scheme(Adw.ColorScheme.DEFAULT)
+            apply_noir_crimson_theme(False)
 
         self.config.set_setting('app-theme', theme_key)
         action = self.lookup_action('set-app-theme')
         if action is not None:
             action.set_state(GLib.Variant('s', theme_key))
         self._sync_theme_menu_button()
+        welcome = getattr(self, 'welcome_view', None)
+        if welcome is not None and hasattr(welcome, 'refresh_brand_mark'):
+            try:
+                welcome.refresh_brand_mark()
+            except Exception:
+                pass
 
     def _install_main_menu_theme_selector(self) -> None:
         """Fill the main menu's custom theme-selector placeholder."""
@@ -3586,6 +3610,7 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         menu.append(_('Follow System'), 'win.set-app-theme::default')
         menu.append(_('Light'), 'win.set-app-theme::light')
         menu.append(_('Dark'), 'win.set-app-theme::dark')
+        menu.append(_('Noir Crimson'), 'win.set-app-theme::noir-crimson')
         return menu
 
     def _sync_theme_menu_button(self) -> None:
@@ -3597,6 +3622,7 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
             'default': _('Follow System'),
             'light': _('Light'),
             'dark': _('Dark'),
+            'noir-crimson': _('Noir Crimson'),
         }
         saved = str(self.config.get_setting('app-theme', 'default'))
         current = labels.get(saved, labels['default'])

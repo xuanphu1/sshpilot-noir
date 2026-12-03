@@ -413,6 +413,20 @@ class Config(GObject.Object):
                     '#66D9EF', '#AE81FF', '#A1EFE4', '#F9F8F5'
                 ]
             },
+            'noir_crimson': {
+                'name': 'Noir Crimson',
+                'foreground': '#F2F4F8',
+                'background': '#090A0E',
+                'cursor_color': '#E01E37',
+                'highlight_background': '#4A0B16',
+                'highlight_foreground': '#FFFFFF',
+                'palette': [
+                    '#14161D', '#D92638', '#4EBA6F', '#E5B567',
+                    '#6C99BB', '#B469A6', '#56B6C2', '#E2E6EE',
+                    '#5C6370', '#FF3B52', '#6CD98B', '#F5D08A',
+                    '#8BB8DE', '#D28BC5', '#76D4DF', '#FFFFFF'
+                ]
+            },
             'dracula': {
                 'name': 'Dracula',
                 'foreground': '#F8F8F2',

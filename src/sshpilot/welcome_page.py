@@ -184,27 +184,64 @@ class WelcomePage(Gtk.Overlay):
     # --- Brand mark ---
 
     def _build_brand_mark(self, size: int = 96):
-        """The flat app icon above the search field.
+        """The app icon or Noir Crimson emblem above the search field."""
+        frame = Gtk.Box()
+        frame.set_halign(Gtk.Align.CENTER)
+        frame.set_valign(Gtk.Align.CENTER)
+        frame.set_margin_bottom(20)
+        frame.set_size_request(size, size)
+        frame.set_overflow(Gtk.Overflow.HIDDEN)
 
-        Rasterised from the bundled resource rather than the icon theme: this
-        is a full-colour mark, not a symbolic icon, and the resource is present
-        even when the app runs from a source checkout.
-        """
         img = Gtk.Image()
         img.set_pixel_size(size)
-        # Keep the search field in exactly the same first-frame position while
-        # the decorative resource is decoded after paint.
         img.set_size_request(size, size)
         img.set_halign(Gtk.Align.CENTER)
-        img.set_margin_bottom(20)
-        # Decorative: the search field beside it carries the accessible name.
         img.set_accessible_role(Gtk.AccessibleRole.PRESENTATION)
+        frame.append(img)
+
+        self._brand_mark_frame = frame
+        self._brand_mark_img = img
+        self._brand_mark_size = size
+
         schedule = getattr(self.window, '_run_after_first_paint', None)
         if callable(schedule):
-            schedule(lambda: self._load_brand_mark(img, size))
+            schedule(self.refresh_brand_mark)
         else:
+            self.refresh_brand_mark()
+        return frame
+
+    def refresh_brand_mark(self) -> bool:
+        """Render either the Noir Crimson emblem or the default app mark."""
+        img = getattr(self, '_brand_mark_img', None)
+        frame = getattr(self, '_brand_mark_frame', None)
+        size = int(getattr(self, '_brand_mark_size', 96) or 96)
+        if img is None:
+            return GLib.SOURCE_REMOVE
+        try:
+            from .noir_crimson_theme import is_noir_crimson_theme, noir_crimson_emblem_path
+
+            theme_key = (
+                self.config.get_setting('app-theme', 'default')
+                if getattr(self, 'config', None) is not None
+                else 'default'
+            )
+            emblem = noir_crimson_emblem_path() if is_noir_crimson_theme(theme_key) else None
+            if emblem:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    emblem, size * 2, size * 2, True
+                )
+                img.set_from_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+                img.set_visible(True)
+                if frame is not None:
+                    frame.add_css_class('noir-crimson-emblem')
+            else:
+                if frame is not None:
+                    frame.remove_css_class('noir-crimson-emblem')
+                self._load_brand_mark(img, size)
+        except Exception:
+            logger.debug("Start page mark refresh unavailable", exc_info=True)
             self._load_brand_mark(img, size)
-        return img
+        return GLib.SOURCE_REMOVE
 
     @staticmethod
     def _load_brand_mark(img, size: int) -> bool:
@@ -214,6 +251,7 @@ class WelcomePage(Gtk.Overlay):
             pixbuf = GdkPixbuf.Pixbuf.new_from_resource_at_scale(
                 _BRAND_MARK_RESOURCE, size * 2, size * 2, True)
             img.set_from_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+            img.set_visible(True)
         except Exception:
             logger.debug("Start page mark unavailable", exc_info=True)
             img.set_visible(False)
