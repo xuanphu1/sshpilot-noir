@@ -1845,11 +1845,34 @@ class PyXtermTerminalBackend:
             # themes alike) with *no* selectionForeground, which leaves every
             # selected cell painted in its own color.  See _reset_highlight().
             sel_bg = _translucent_css(fg, 0.35)
+            # Blurred atmospheric wallpaper for Noir Crimson theme
+            wallpaper_uri = ""
+            try:
+                from .noir_crimson_theme import (
+                    NOIR_CRIMSON_TERMINAL_THEME,
+                    is_noir_crimson_theme,
+                    noir_crimson_wallpaper_data_uri,
+                )
+
+                app_theme = (
+                    owner.config.get_setting("app-theme", "default")
+                    if owner.config
+                    else "default"
+                )
+                if (
+                    is_noir_crimson_theme(app_theme)
+                    or str(theme_name or "").lower() == NOIR_CRIMSON_TERMINAL_THEME
+                ):
+                    wallpaper_uri = noir_crimson_wallpaper_data_uri() or ""
+            except Exception:
+                wallpaper_uri = ""
+
+            effective_term_bg = "rgba(7, 8, 11, 0.34)" if wallpaper_uri else bg
             theme_js = f"""
             (function() {{
                 if (typeof window.term !== 'undefined') {{
                     var theme = {{
-                        background: {json.dumps(bg)},
+                        background: {json.dumps(effective_term_bg)},
                         foreground: {json.dumps(fg)},
                         cursor: {json.dumps(cursor)},
                         selectionBackground: {json.dumps(sel_bg)}
@@ -1875,11 +1898,26 @@ class PyXtermTerminalBackend:
                         theme.brightWhite = palette[15];
                     }}
                     window.term.options.theme = theme;
-                    var pageBg = theme.background || '#000000';
+                    var pageBg = {json.dumps(bg)} || '#000000';
+                    var wallpaperUri = {json.dumps(wallpaper_uri)};
                     document.documentElement.style.background = pageBg;
                     document.body.style.background = pageBg;
+                    var bgEl = document.getElementById('bg-wallpaper');
                     var terminalEl = document.getElementById('terminal');
-                    if (terminalEl) terminalEl.style.background = pageBg;
+                    var vp = document.querySelector('.xterm-viewport');
+                    if (bgEl && wallpaperUri) {{
+                        bgEl.style.backgroundImage = 'url("' + wallpaperUri + '")';
+                        bgEl.style.opacity = '0.82';
+                        if (terminalEl) terminalEl.style.background = 'transparent';
+                        if (vp) vp.style.backgroundColor = 'transparent';
+                    }} else {{
+                        if (bgEl) {{
+                            bgEl.style.opacity = '0';
+                            bgEl.style.backgroundImage = 'none';
+                        }}
+                        if (terminalEl) terminalEl.style.background = pageBg;
+                        if (vp) vp.style.backgroundColor = pageBg;
+                    }}
                 }}
             }})();
             """

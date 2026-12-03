@@ -9,8 +9,11 @@ Adwaita themes.
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
+from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
 import gi
@@ -266,6 +269,75 @@ def noir_crimson_emblem_path() -> Optional[str]:
     return candidate if os.path.isfile(candidate) else None
 
 
+def noir_crimson_wallpaper_path() -> Optional[str]:
+    """Return absolute path to the pre-blurred Noir Crimson wallpaper if present."""
+    candidate = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "resources",
+        "noir-crimson-wallpaper.jpg",
+    )
+    return candidate if os.path.isfile(candidate) else None
+
+
+@lru_cache(maxsize=1)
+def noir_crimson_wallpaper_data_uri() -> Optional[str]:
+    """Return a compact base64 data URI for the blurred wallpaper (WebKit-safe)."""
+    path = noir_crimson_wallpaper_path()
+    if not path:
+        return None
+    try:
+        raw = Path(path).read_bytes()
+        encoded = base64.b64encode(raw).decode("ascii")
+        return f"data:image/jpeg;base64,{encoded}"
+    except Exception:
+        logger.debug("Could not read Noir Crimson wallpaper asset", exc_info=True)
+        return None
+
+
+def _build_noir_crimson_css() -> str:
+    wallpaper = noir_crimson_wallpaper_path()
+    if not wallpaper:
+        return NOIR_CRIMSON_CSS
+    uri = Path(wallpaper).resolve().as_uri()
+    wallpaper_css = f"""
+/* === Blurred Atmospheric Suit & Crimson Tie Backdrop === */
+.startpage {{
+    background-color: #07080B;
+    background-image: url("{uri}");
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+}}
+
+.content-pane,
+.terminal-bg {{
+    background-color: #07080B;
+    background-image: url("{uri}");
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+}}
+
+.terminal-card {{
+    background-color: rgba(8, 9, 13, 0.72);
+    background-image: url("{uri}");
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+}}
+
+.session-section-card {{
+    background-color: rgba(14, 16, 22, 0.86);
+}}
+
+.rtfwd-card,
+.sft-xfer-card {{
+    background-color: rgba(20, 23, 31, 0.88);
+}}
+"""
+    return NOIR_CRIMSON_CSS + "\n" + wallpaper_css
+
+
 def is_noir_crimson_theme(theme_key: Optional[str]) -> bool:
     return str(theme_key or "").strip().lower() == NOIR_CRIMSON_THEME_ID
 
@@ -292,7 +364,7 @@ def apply_noir_crimson_theme(enabled: bool) -> bool:
 
     try:
         provider = Gtk.CssProvider()
-        provider.load_from_data(NOIR_CRIMSON_CSS.encode("utf-8"))
+        provider.load_from_data(_build_noir_crimson_css().encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             display,
             provider,

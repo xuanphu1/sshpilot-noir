@@ -3596,6 +3596,14 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
                 welcome.refresh_brand_mark()
             except Exception:
                 pass
+        terminal_manager = getattr(self, 'terminal_manager', None)
+        if terminal_manager is not None and hasattr(terminal_manager, 'iter_terminals'):
+            try:
+                for term in terminal_manager.iter_terminals():
+                    if hasattr(term, 'apply_theme'):
+                        term.apply_theme()
+            except Exception:
+                pass
 
     def _install_main_menu_theme_selector(self) -> None:
         """Fill the main menu's custom theme-selector placeholder."""

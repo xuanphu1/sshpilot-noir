@@ -129,6 +129,7 @@ def _build_shell_html_impl(
         "cursorBlink": True,
         "scrollback": 1000,
         "macOptionIsMeta": True,
+        "allowTransparency": True,
         # Required for SearchAddon decorations / overview ruler (proposed API).
         # https://xtermjs.org/docs/api/terminal/interfaces/iterminaloptions/
         "allowProposedApi": True,
@@ -150,9 +151,13 @@ def _build_shell_html_impl(
      gap. Page background must match term theme — fit() only paints whole rows. */
   html, body {{ margin:0; padding:0; width:100%; height:100%; overflow:hidden;
                background:{json.dumps(background)[1:-1]}; }}
+  #bg-wallpaper {{ position:fixed; inset:0; z-index:0; pointer-events:none;
+                   background-size:cover; background-position:center;
+                   background-repeat:no-repeat; opacity:0;
+                   transition:opacity 240ms ease; }}
   /* Same inner padding as the VTE backend (terminalwidget vte-terminal),
      so the prompt clears the card edge; border-box keeps fit() sizing right. */
-  #terminal {{ width:100%; height:100%; background:inherit;
+  #terminal {{ position:relative; z-index:1; width:100%; height:100%; background:inherit;
               padding:4px 8px; box-sizing:border-box; }}
   .xterm, .xterm-viewport, .xterm-screen {{ height:100% !important; }}
   /* Autocomplete popup (window.sshpilotAC); panel/accent colors set at show time. */
@@ -171,6 +176,7 @@ def _build_shell_html_impl(
 <script>{core}</script>
 {addons}
 </head><body>
+<div id="bg-wallpaper"></div>
 <div id="terminal"></div>
 <div id="ac"></div>
 <script>
