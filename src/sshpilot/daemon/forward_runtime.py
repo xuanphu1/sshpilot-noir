@@ -13,12 +13,14 @@ docstring for the ``session_id``-as-correlation-key rationale reused here).
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol, Sequence, Set, Tuple
 
 from sshpilot.api.errors import ErrorCode, SshPilotError
@@ -115,6 +117,144 @@ class UnsupportedForwardProcessRunner:
         return
 
 
+_MAX_CAPTURED_STDERR_BYTES = 8192
+_MUX_POLL_INTERVAL_SECONDS = 2.0
+
+
+def _extract_forward_flag_and_spec(argv: Sequence[str]) -> Optional[Tuple[str, str]]:
+    """Extract ``(-L|-R|-D, spec)`` from a prepared forward SSH argv."""
+    items = tuple(argv)
+    for idx, token in enumerate(items):
+        if token in ("-L", "-R", "-D") and idx + 1 < len(items):
+            spec = items[idx + 1]
+            if isinstance(spec, str) and spec.strip():
+                return token, spec.strip()
+        elif isinstance(token, str) and len(token) > 2 and token[:2] in ("-L", "-R", "-D"):
+            return token[:2], token[2:].strip()
+    return None
+
+
+def _last_nonempty_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+class _MultiplexedForwardHandle:
+    """Handle for one forward activated via ``ssh -O forward`` on a live ControlMaster.
+
+    Explicitly owns ONLY this single forwarding spec; ``terminate()`` runs
+    ``ssh -O cancel`` for this spec and never terminates the shared master.
+    """
+
+    def __init__(
+        self,
+        *,
+        control_path: Path,
+        forward_flag: str,
+        forward_spec: str,
+        ssh_binary: str,
+        on_exit: ForwardExitCallback,
+        unregister: Callable[["_MultiplexedForwardHandle"], None],
+        poll_interval: float = _MUX_POLL_INTERVAL_SECONDS,
+        cancel_fn: Optional[Callable[..., Any]] = None,
+        probe_fn: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self._control_path = control_path
+        self._forward_flag = forward_flag
+        self._forward_spec = forward_spec
+        self._ssh_binary = ssh_binary
+        self._on_exit = on_exit
+        self._unregister = unregister
+        self._poll_interval = max(0.05, float(poll_interval))
+        self._cancel_fn = cancel_fn
+        self._probe_fn = probe_fn
+        self._stop_event = threading.Event()
+        self._done_event = threading.Event()
+        self._lock = threading.Lock()
+        self._return_code: Optional[int] = None
+        self._cancelled = False
+        self._last_error = ""
+        self._watcher = threading.Thread(
+            target=self._watch_master,
+            name="sshpilot-mux-forward-watch",
+            daemon=True,
+        )
+        self._watcher.start()
+
+    def last_error_text(self) -> str:
+        with self._lock:
+            return self._last_error
+
+    def _watch_master(self) -> None:
+        from .control_masters import MasterState, probe_control_master
+
+        probe = self._probe_fn or probe_control_master
+        while not self._stop_event.wait(self._poll_interval):
+            try:
+                result = probe(self._control_path, retry_delays=())
+                if result.state is MasterState.ABSENT:
+                    with self._lock:
+                        self._last_error = "The underlying SSH ControlMaster connection closed."
+                    self._finish(255)
+                    return
+            except Exception:
+                logger.debug("ControlMaster forward health check failed", exc_info=True)
+        self._finish(0)
+
+    def _cancel_once(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+        from .control_masters import cancel_on_control_master
+
+        cancel = self._cancel_fn or cancel_on_control_master
+        try:
+            res = cancel(
+                self._control_path,
+                self._forward_flag,
+                self._forward_spec,
+                ssh_binary=self._ssh_binary,
+            )
+            if not getattr(res, "ok", True):
+                logger.debug(
+                    "ssh -O cancel %s %s returned rc=%s (%s)",
+                    self._forward_flag,
+                    self._forward_spec,
+                    getattr(res, "returncode", None),
+                    getattr(res, "message", ""),
+                )
+        except Exception:
+            logger.debug("ssh -O cancel failed", exc_info=True)
+
+    def _finish(self, return_code: int) -> None:
+        with self._lock:
+            if self._return_code is not None:
+                return
+            self._return_code = return_code
+        self._done_event.set()
+        self._unregister(self)
+        try:
+            self._on_exit(return_code)
+        except Exception:
+            logger.debug("Mux forward exit callback failed", exc_info=True)
+
+    def terminate(self) -> None:
+        self._cancel_once()
+        self._stop_event.set()
+
+    def kill(self) -> None:
+        self.terminate()
+
+    def wait(self, timeout: float) -> Optional[int]:
+        if self._done_event.wait(timeout=max(0.0, timeout)):
+            return self._return_code
+        return None
+
+    def poll(self) -> Optional[int]:
+        return self._return_code
+
+
 class _OwnedForwardProcess:
     def __init__(
         self,
@@ -130,13 +270,56 @@ class _OwnedForwardProcess:
         self._cleanup_paths = tuple(cleanup_paths)
         self._lock = threading.Lock()
         self._notified = False
+        self._stderr_chunks: List[bytes] = []
+        self._stderr_bytes = 0
+        self._stderr_thread: Optional[threading.Thread] = None
+        if getattr(process, "stderr", None) is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                name="sshpilot-forward-stderr",
+                daemon=True,
+            )
+            self._stderr_thread.start()
         self._reaper = threading.Thread(
             target=self._reap, name="sshpilot-forward-reaper", daemon=True
         )
         self._reaper.start()
 
+    def _drain_stderr(self) -> None:
+        stream = self._process.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(1024)
+                if not chunk:
+                    break
+                with self._lock:
+                    if self._stderr_bytes < _MAX_CAPTURED_STDERR_BYTES:
+                        remaining = _MAX_CAPTURED_STDERR_BYTES - self._stderr_bytes
+                        piece = chunk[:remaining]
+                        self._stderr_chunks.append(piece)
+                        self._stderr_bytes += len(piece)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def last_error_text(self) -> str:
+        with self._lock:
+            raw = b"".join(self._stderr_chunks)
+        return _last_nonempty_line(raw.decode("utf-8", "replace"))
+
     def _reap(self) -> None:
         return_code = self._process.wait()
+        if self._stderr_thread is not None:
+            try:
+                self._stderr_thread.join(timeout=0.5)
+            except Exception:
+                pass
         self._notify(return_code)
 
     def _notify(self, return_code: Optional[int]) -> None:
@@ -189,7 +372,8 @@ class _OwnedForwardProcess:
 
 
 class SubprocessForwardProcessRunner:
-    """Spawn ``ssh -N -L/-R/-D … -o ExitOnForwardFailure=yes``.
+    """Activate a forward via OpenSSH ControlMaster ``-O forward`` when a live
+    master is available, or spawn a dedicated ``ssh -N -L/-R/-D`` process.
 
     ``command_builder`` is the daemon-internal injection point (never reached
     through the wire protocol) that returns the canonical argv/env for one
@@ -201,19 +385,90 @@ class SubprocessForwardProcessRunner:
     def __init__(
         self,
         command_builder: Callable[[SessionLaunchSpec], Tuple[Sequence[str], Dict[str, str]]],
+        *,
+        enable_multiplex_control: bool = True,
     ) -> None:
         if not callable(command_builder):
             raise TypeError("forward command builder must be callable")
         self._command_builder = command_builder
+        self._enable_multiplex_control = bool(enable_multiplex_control)
         self._lock = threading.Lock()
-        self._handles: Set[_OwnedForwardProcess] = set()
+        self._handles: Set[Any] = set()
         self._closed = False
+
+    def _try_start_via_control_master(
+        self,
+        spec: SessionLaunchSpec,
+        argv: Tuple[str, ...],
+        env: Dict[str, str],
+        on_exit: ForwardExitCallback,
+    ) -> Optional[_MultiplexedForwardHandle]:
+        if not self._enable_multiplex_control:
+            return None
+        if os.path.basename(argv[0]) not in ("ssh", "ssh.exe"):
+            return None
+        extracted = _extract_forward_flag_and_spec(argv)
+        if extracted is None:
+            return None
+
+        from .control_masters import (
+            MasterState,
+            forward_on_control_master,
+            probe_control_master,
+            resolve_launch_control_path,
+        )
+
+        control_path = resolve_launch_control_path(argv, env)
+        if control_path is None:
+            return None
+        if probe_control_master(control_path, retry_delays=()).state is not MasterState.LIVE:
+            return None
+
+        flag, forward_spec = extracted
+        res = forward_on_control_master(
+            control_path,
+            flag,
+            forward_spec,
+            ssh_binary=argv[0],
+        )
+        if res.ok:
+            logger.info(
+                "Activated %s %s via live ControlMaster %s",
+                flag,
+                forward_spec,
+                control_path.name,
+            )
+            return _MultiplexedForwardHandle(
+                control_path=control_path,
+                forward_flag=flag,
+                forward_spec=forward_spec,
+                ssh_binary=argv[0],
+                on_exit=on_exit,
+                unregister=self._unregister,
+            )
+
+        if res.master_unavailable:
+            logger.debug(
+                "ControlMaster %s unavailable during -O forward; falling back to ssh -N",
+                control_path.name,
+            )
+            return None
+
+        msg = res.message or "The SSH master rejected the port forwarding request"
+        lower = msg.lower()
+        code = (
+            ErrorCode.FORWARD_BIND_FAILED
+            if ("address already in use" in lower or "cannot listen" in lower)
+            else ErrorCode.FORWARD_STARTUP_FAILED
+        )
+        raise SshPilotError(code, msg, connection_id=spec.connection_id)
 
     def start(
         self,
         spec: SessionLaunchSpec,
         on_exit: ForwardExitCallback,
     ) -> ForwardProcessHandle:
+        import shutil
         from sshpilot.core.ssh_config_forward_strip import FORWARD_SSH_CONFIG_ROOT_ENV
 
         argv, environment = self._command_builder(spec)
@@ -229,23 +484,38 @@ class SubprocessForwardProcessRunner:
         with self._lock:
             if self._closed:
                 if cleanup_root:
-                    import shutil
-
                     shutil.rmtree(cleanup_root, ignore_errors=True)
                 raise RuntimeError("forward process runner is closed")
+
+        # Prefer OpenSSH multiplexing (-O forward / -O cancel) when a live
+        # ControlMaster already exists for this connection.
+        try:
+            mux_handle = self._try_start_via_control_master(spec, argv, env, on_exit)
+        except Exception:
+            if cleanup_root:
+                shutil.rmtree(cleanup_root, ignore_errors=True)
+            raise
+        if mux_handle is not None:
+            if cleanup_root:
+                shutil.rmtree(cleanup_root, ignore_errors=True)
+            with self._lock:
+                if self._closed:
+                    mux_handle.terminate()
+                    raise RuntimeError("forward process runner is closed")
+                self._handles.add(mux_handle)
+            return mux_handle
+
         try:
             process = subprocess.Popen(
                 argv,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 env=env,
                 close_fds=True,
             )
         except Exception:
             if cleanup_root:
-                import shutil
-
                 shutil.rmtree(cleanup_root, ignore_errors=True)
             raise
         record_owned_process_or_abandon(process, kind=KIND_FORWARD)
@@ -263,7 +533,7 @@ class SubprocessForwardProcessRunner:
             self._handles.add(handle)
         return handle
 
-    def _unregister(self, handle: _OwnedForwardProcess) -> None:
+    def _unregister(self, handle: Any) -> None:
         with self._lock:
             self._handles.discard(handle)
 
@@ -369,6 +639,13 @@ class ForwardRuntime:
         self._creation_order: List[ForwardId] = []
         self._accepting_commands = True
         self._closed = False
+        self._authenticated_callback: Optional[Callable[[SessionId], None]] = None
+
+    def set_authenticated_callback(
+        self, callback: Optional[Callable[[SessionId], None]]
+    ) -> None:
+        """Register a hook notified with ``SessionId(forward_id)`` when ACTIVE."""
+        self._authenticated_callback = callback
 
     def subscribe_events(self, callback: CoreEventCallback) -> Subscription:
         with self._lock:
@@ -492,10 +769,11 @@ class ForwardRuntime:
         if closing:
             return
         if not self._detect_active(record):
+            detail = self._handle_error_text(handle)
             self._fail(
                 record,
                 ErrorCode.FORWARD_STARTUP_FAILED,
-                "The forward did not become active",
+                detail or "The forward did not become active",
             )
             return
         with self._lock:
@@ -503,6 +781,13 @@ class ForwardRuntime:
                 return
             record.active_at = self._clock()
             event = self._transition_locked(record, ForwardState.ACTIVE)
+            auth_cb = self._authenticated_callback
+            auth_scope = SessionId(str(record.forward_id))
+        if callable(auth_cb):
+            try:
+                auth_cb(auth_scope)
+            except Exception:
+                logger.debug("Forward authenticated callback failed", exc_info=True)
         self._publish((event,))
 
     def reject_pending_start(self, forward_id: ForwardId) -> None:
@@ -527,6 +812,47 @@ class ForwardRuntime:
             self._fail(record, code, message)
 
     def _check_bind_available(self, record: _ForwardRecord) -> None:
+        # Check against other live (STARTING/ACTIVE) forwards first to prevent
+        # concurrent duplicate or overlapping bind races.
+        with self._lock:
+            for other in self._records.values():
+                if other.forward_id == record.forward_id:
+                    continue
+                if other.state not in {ForwardState.STARTING, ForwardState.ACTIVE}:
+                    continue
+                if (
+                    record.forward_type is ForwardType.REMOTE
+                    and other.forward_type is ForwardType.REMOTE
+                    and other.connection_id == record.connection_id
+                    and other.bind_port == record.bind_port
+                    and (
+                        other.bind_host.lower() == record.bind_host.lower()
+                        or other.bind_host in _BIND_ANY_HOSTS
+                        or record.bind_host in _BIND_ANY_HOSTS
+                    )
+                ):
+                    raise SshPilotError(
+                        ErrorCode.FORWARD_BIND_FAILED,
+                        f"Remote port {record.bind_port} on {record.bind_host} is already forwarded",
+                        connection_id=record.connection_id,
+                    )
+                if (
+                    record.forward_type is not ForwardType.REMOTE
+                    and other.forward_type is not ForwardType.REMOTE
+                    and record.bind_port > 0
+                    and other.bind_port == record.bind_port
+                    and (
+                        other.bind_host.lower() == record.bind_host.lower()
+                        or other.bind_host in _BIND_ANY_HOSTS
+                        or record.bind_host in _BIND_ANY_HOSTS
+                    )
+                ):
+                    raise SshPilotError(
+                        ErrorCode.FORWARD_BIND_FAILED,
+                        "The requested local port is already in use",
+                        connection_id=record.connection_id,
+                    )
+
         if record.forward_type is ForwardType.REMOTE:
             return  # The bind happens on the remote host; nothing local to check.
         host = record.bind_host
@@ -545,14 +871,25 @@ class ForwardRuntime:
         finally:
             probe.close()
 
+    @staticmethod
+    def _handle_error_text(handle: Any) -> str:
+        getter = getattr(handle, "last_error_text", None)
+        if callable(getter):
+            try:
+                return str(getter() or "").strip()
+            except Exception:
+                return ""
+        return ""
+
     def _detect_active(self, record: _ForwardRecord) -> bool:
         """Wait until the forward is truthfully usable.
 
         Local and dynamic forwards must accept a TCP connect on the bind
         address before ``ACTIVE`` — process-alive alone is not enough
-        (auth can still be in progress). Remote forwards bind on the SSH
-        server, so a short process-alive window after
-        ``ExitOnForwardFailure=yes`` is the honest signal OpenSSH exposes.
+        (auth can still be in progress). Remote forwards activated over a live
+        ControlMaster (``-O forward``) are confirmed synchronously by the SSH
+        server; standalone ``ssh -N -R`` uses a short process-alive window
+        after ``ExitOnForwardFailure=yes``.
         """
 
         started = self._monotonic()
@@ -564,6 +901,8 @@ class ForwardRuntime:
                 handle = record.handle
             if handle is None or handle.poll() is not None:
                 return False
+            if isinstance(handle, _MultiplexedForwardHandle) and not check_bind:
+                return True
             if check_bind:
                 if self._can_connect(record.bind_host, record.bind_port):
                     return True
@@ -592,16 +931,18 @@ class ForwardRuntime:
             record = self._records.get(forward_id)
             if record is None or record.state in {ForwardState.CLOSED, ForwardState.FAILED}:
                 return
+            handle = record.handle
             record.handle = None
             if record.state is ForwardState.CLOSING:
                 event = self._transition_locked(record, ForwardState.CLOSED)
                 self._publish((event,))
                 return
         # STARTING or ACTIVE exited on its own — an unexpected failure.
+        detail = self._handle_error_text(handle)
         self._fail(
             record,
             ErrorCode.FORWARD_NOT_ACTIVE,
-            self._exit_message(return_code),
+            detail or self._exit_message(return_code),
         )
 
     @staticmethod

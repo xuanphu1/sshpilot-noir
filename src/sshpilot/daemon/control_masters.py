@@ -436,3 +436,144 @@ def terminate_owned_control_masters(
     return tuple(
         probe for probe in remaining if probe.state is not MasterState.ABSENT
     )
+
+
+@dataclass(frozen=True)
+class ControlForwardResult:
+    """Result of an ``ssh -O forward`` or ``ssh -O cancel`` mux operation."""
+
+    ok: bool
+    returncode: int
+    message: str = ""
+    master_unavailable: bool = False
+
+
+def _extract_control_error_text(stdout: bytes, stderr: bytes) -> str:
+    combined = b"\n".join(part for part in (stderr, stdout) if part)
+    text = combined.decode("utf-8", "replace")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _run_control_forward_command(
+    path: Path,
+    action: str,
+    forward_flag: str,
+    spec: str,
+    *,
+    ssh_binary: str = "ssh",
+    timeout: float = 10.0,
+    runner=None,
+) -> ControlForwardResult:
+    """Execute ``ssh -O forward`` or ``ssh -O cancel`` against a live master.
+
+    Never invokes ``-O exit``: the shared ControlMaster remains alive for all
+    other sessions and forwards.
+    """
+    if action not in ("forward", "cancel"):
+        raise ValueError(f"unsupported control forward action: {action!r}")
+    if forward_flag not in ("-L", "-R", "-D"):
+        raise ValueError(f"unsupported forward flag: {forward_flag!r}")
+    if not spec or not spec.strip():
+        raise ValueError("forward spec must be non-empty")
+
+    cmd = [
+        ssh_binary,
+        *CONTROL_COMMAND_OPTIONS,
+        "-o",
+        f"ControlPath={path}",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-O",
+        action,
+        forward_flag,
+        spec,
+        "sshpilot-controlmaster",
+    ]
+    run = runner if runner is not None else subprocess.run
+    try:
+        result = run(
+            cmd,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return ControlForwardResult(
+            ok=False,
+            returncode=-1,
+            message=f"Timed out waiting for ControlMaster to {action} port forward.",
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ControlForwardResult(
+            ok=False,
+            returncode=-1,
+            message=str(exc) or f"Could not execute ssh -O {action}.",
+            master_unavailable=True,
+        )
+
+    rc = int(getattr(result, "returncode", 1))
+    stdout = getattr(result, "stdout", b"") or b""
+    stderr = getattr(result, "stderr", b"") or b""
+    if isinstance(stdout, str):
+        stdout = stdout.encode("utf-8", "replace")
+    if isinstance(stderr, str):
+        stderr = stderr.encode("utf-8", "replace")
+
+    if rc == 0:
+        return ControlForwardResult(ok=True, returncode=0)
+
+    combined = b"\n".join(part for part in (stderr, stdout) if part)
+    unavailable = bool(
+        output_shows_no_master(combined)
+        or _HANDSHAKE_FAILED_PATTERN.search(combined)
+    )
+    return ControlForwardResult(
+        ok=False,
+        returncode=rc,
+        message=_extract_control_error_text(stdout, stderr)
+        or f"ControlMaster rejected -O {action} (exit status {rc}).",
+        master_unavailable=unavailable,
+    )
+
+
+def forward_on_control_master(
+    path: Path,
+    forward_flag: str,
+    spec: str,
+    *,
+    ssh_binary: str = "ssh",
+    timeout: float = 10.0,
+    runner=None,
+) -> ControlForwardResult:
+    """Activate one temporary forward over a verified live ControlMaster."""
+    return _run_control_forward_command(
+        path,
+        "forward",
+        forward_flag,
+        spec,
+        ssh_binary=ssh_binary,
+        timeout=timeout,
+        runner=runner,
+    )
+
+
+def cancel_on_control_master(
+    path: Path,
+    forward_flag: str,
+    spec: str,
+    *,
+    ssh_binary: str = "ssh",
+    timeout: float = 5.0,
+    runner=None,
+) -> ControlForwardResult:
+    """Cancel one temporary forward on a ControlMaster without exiting the master."""
+    return _run_control_forward_command(
+        path,
+        "cancel",
+        forward_flag,
+        spec,
+        ssh_binary=ssh_binary,
+        timeout=timeout,
+        runner=runner,
+    )

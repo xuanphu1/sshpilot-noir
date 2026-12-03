@@ -1005,18 +1005,21 @@ class DaemonConnectionLaunchProvider:
                 "Port forwarding requires an SSH connection",
                 connection_id=connection_id,
             )
-        if forward_type == "local":
-            forward_flag, rule = "-L", f"{bind_host}:{bind_port}:{destination_host}:{destination_port}"
-        elif forward_type == "remote":
-            forward_flag, rule = "-R", f"{bind_host}:{bind_port}:{destination_host}:{destination_port}"
-        elif forward_type == "dynamic":
-            forward_flag, rule = "-D", f"{bind_host}:{bind_port}" if bind_host else str(bind_port)
-        else:
+        if forward_type not in ("local", "remote", "dynamic"):
             raise SshPilotError(
                 ErrorCode.INVALID_REQUEST,
                 "The requested forward type is not supported",
                 connection_id=connection_id,
             )
+        from ..core.forwards.runtime_rules import format_ssh_forward_spec
+
+        forward_flag, rule = format_ssh_forward_spec(
+            forward_type,
+            bind_host,
+            bind_port,
+            destination_host,
+            destination_port,
+        )
         argv, environment = self._prepare_ssh_launch(
             connection,
             interaction_policy=interaction_policy,

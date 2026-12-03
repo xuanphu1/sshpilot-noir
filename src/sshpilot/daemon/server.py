@@ -774,6 +774,9 @@ class DaemonServer:
                 )
             else:
                 self._forward_runtime = ForwardRuntime(self._connection_service)
+            self._forward_runtime.set_authenticated_callback(
+                self._interaction_broker.mark_authenticated
+            )
             if scp_backend is None:
                 scp_provider = getattr(
                     getattr(self._connection_service, "_launch_provider", None),
