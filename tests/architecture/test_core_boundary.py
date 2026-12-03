@@ -122,6 +122,22 @@ ALLOWED: frozenset[tuple[str, str, str]] = frozenset(
         # -- transfer conflict-policy mapping ---------------------------
         ("file_manager_window.py", "transfers", "OverwritePolicy"),
         ("file_manager_window.py", "transfers", "ui_conflict_response_to_policy"),
+        # -- per-session transfer queue model (pure) --------------------
+        ("session_file_transfer_panel.py", "transfers.queue_model", "SessionTransferDirection"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "SessionTransferRecord"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "SessionTransferStatus"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "TransferRateTracker"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "TransferSpecItem"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "build_download_items"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "build_upload_items"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "describe_transfer_items"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "format_bytes"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "format_transfer_metrics"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "is_valid_remote_directory"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "join_remote_path"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "new_session_transfer_id"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "parent_remote_path"),
+        ("session_file_transfer_panel.py", "transfers.queue_model", "resolve_upload_destination"),
         # -- prompt classification policy (pure) ------------------------
         ("askpass_utils.py", "interaction", "classify_prompt"),
         ("askpass_utils.py", "interaction", "PromptKind"),
