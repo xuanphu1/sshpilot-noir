@@ -720,10 +720,20 @@ class TerminalWidget(Gtk.Box):
         self.save_connection_revealer.set_child(self.save_connection_banner)
         self.terminal_stack.append(self.save_connection_revealer)
 
-        # Container for terminal stack only
+        # Container for session toolbar (SSH sessions) + terminal stack
         self.container_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.container_box.set_hexpand(True)
         self.container_box.set_vexpand(True)
+
+        self.session_toolbar = None
+        self._session_tools_container = None
+        self._tools_paned = None
+        self._tools_panel_width = 370
+        self._session_file_transfer_panel = None
+        self._session_forward_panel = None
+        self._session_forward_manager = None
+        self._init_session_tools_chrome()
+
         self.container_box.append(self.terminal_stack)
 
         # Rounded-corner card framing the terminal, matching the file manager
@@ -803,6 +813,386 @@ class TerminalWidget(Gtk.Box):
             self.terminal_container.append(scrollbar)
             self._vte_scrollbar = scrollbar
 
+    # ── session toolbar & collapsible side panels (Sections A / B / C) ─────
+
+    def _session_display_label(self) -> str:
+        conn = getattr(self, "connection", None)
+        if conn is None:
+            return ""
+        return (
+            getattr(conn, "display_name", None)
+            or getattr(conn, "nickname", None)
+            or getattr(conn, "host", None)
+            or getattr(conn, "hostname", None)
+            or ""
+        )
+
+    def _is_ssh_session_tools_eligible(self) -> bool:
+        if self._is_local_terminal():
+            return False
+        conn = getattr(self, "connection", None)
+        if conn is None:
+            return False
+        protocol = str(getattr(conn, "protocol", "ssh") or "ssh").lower()
+        return protocol == "ssh"
+
+    def _init_session_tools_chrome(self) -> None:
+        """Create the per-session toolbar (Section A) and collapsible side panel."""
+        if not self._is_ssh_session_tools_eligible():
+            return
+        try:
+            from .session_toolbar import SessionToolbar
+            from .session_tools_panel import SessionToolsContainer
+
+            toolbar = SessionToolbar(session_label=self._session_display_label())
+            toolbar.connect("upload-file-requested", self._on_toolbar_upload_file)
+            toolbar.connect("upload-folder-requested", self._on_toolbar_upload_folder)
+            toolbar.connect("file-transfer-toggled", self._on_toolbar_file_transfer_toggled)
+            toolbar.connect(
+                "port-forwarding-toggled", self._on_toolbar_port_forwarding_toggled
+            )
+            toolbar.connect(
+                "connection-settings-requested", self._on_toolbar_connection_settings
+            )
+            self.session_toolbar = toolbar
+            self.container_box.append(toolbar)
+
+            tools_container = SessionToolsContainer()
+            tools_container.connect(
+                "visibility-changed", self._on_session_tools_visibility_changed
+            )
+            tools_container.connect(
+                "section-toggled", self._on_session_tools_section_toggled
+            )
+            self._session_tools_container = tools_container
+        except Exception:
+            logger.debug("Could not initialize session tools chrome", exc_info=True)
+            self.session_toolbar = None
+            self._session_tools_container = None
+
+    def _sync_session_toolbar_state(self, state_name: Optional[str] = None) -> None:
+        toolbar = getattr(self, "session_toolbar", None)
+        if toolbar is None:
+            return
+        try:
+            toolbar.set_session_label(self._session_display_label())
+            toolbar.set_connected(bool(self.is_connected), state_name=state_name)
+            conn = getattr(self, "connection", None)
+            toolbar.set_can_edit_connection(conn is not None and not self._is_local_terminal())
+        except Exception:
+            logger.debug("Could not sync session toolbar state", exc_info=True)
+
+    def _on_session_tools_visibility_changed(self, _container, _visible: bool) -> None:
+        self._rebuild_outer_layout()
+
+    def _on_session_tools_section_toggled(
+        self, _container, section_name: str, is_visible: bool
+    ) -> None:
+        toolbar = getattr(self, "session_toolbar", None)
+        if toolbar is None:
+            return
+        if section_name == "file_transfer":
+            toolbar.set_file_transfer_open(is_visible)
+        elif section_name == "port_forwarding":
+            toolbar.set_port_forwarding_open(is_visible)
+
+    def _ensure_session_forward_panel(self):
+        """Lazily create this session's runtime Port Forwarding panel (Section C)."""
+        if self._session_forward_panel is not None:
+            return self._session_forward_panel
+        container = getattr(self, "_session_tools_container", None)
+        if container is None:
+            return None
+        try:
+            from .session_forward_panel import SessionPortForwardingPanel
+            from .session_forwards import SessionForwardManager
+
+            root = self._resolve_main_window()
+            registry = getattr(root, "session_forward_registry", None) if root else None
+            controller = (
+                root.get_forward_service_controller()
+                if root is not None and hasattr(root, "get_forward_service_controller")
+                else None
+            )
+            manager = SessionForwardManager(
+                connection=self.connection,
+                session_id=str(self.session_id),
+                session_label=self._session_display_label(),
+                controller=controller,
+                registry=registry,
+                controller_provider=(
+                    root.get_forward_service_controller
+                    if root is not None and hasattr(root, "get_forward_service_controller")
+                    else None
+                ),
+            )
+            panel = SessionPortForwardingPanel(
+                manager=manager,
+                parent_window_provider=self._resolve_main_window,
+                on_collapse=lambda: container.set_port_forwarding_visible(False),
+                on_active_count_changed=self._on_session_forward_count_changed,
+                on_toast=self._show_session_toast,
+            )
+            self._session_forward_manager = manager
+            self._session_forward_panel = panel
+            container.set_port_forwarding_widget(panel)
+            return panel
+        except Exception:
+            logger.error("Failed to create session port forwarding panel", exc_info=True)
+            return None
+
+    def _on_session_forward_count_changed(self, count: int) -> None:
+        toolbar = getattr(self, "session_toolbar", None)
+        if toolbar is not None:
+            toolbar.set_active_forward_count(count)
+
+    def _ensure_session_file_transfer_panel(self):
+        """Lazily create this session's File Transfer panel (Section B)."""
+        if self._session_file_transfer_panel is not None:
+            return self._session_file_transfer_panel
+        container = getattr(self, "_session_tools_container", None)
+        if container is None:
+            return None
+        try:
+            from .session_file_transfer_panel import SessionFileTransferPanel
+
+            panel = SessionFileTransferPanel(
+                terminal=self,
+                connection=self.connection,
+                main_window_provider=self._resolve_main_window,
+                on_collapse=lambda: container.set_file_transfer_visible(False),
+                on_active_count_changed=self._on_session_transfer_count_changed,
+                on_toast=self._show_session_toast,
+            )
+            self._session_file_transfer_panel = panel
+            container.set_file_transfer_widget(panel)
+            return panel
+        except Exception:
+            logger.error("Failed to create session file transfer panel", exc_info=True)
+            return None
+
+    def _on_session_transfer_count_changed(self, count: int) -> None:
+        toolbar = getattr(self, "session_toolbar", None)
+        if toolbar is not None:
+            toolbar.set_active_transfer_count(count)
+
+    def _resolve_main_window(self):
+        try:
+            root = self.get_root()
+            if root is not None:
+                return root
+        except Exception:
+            pass
+        return getattr(self, "parent_window", None)
+
+    def _show_session_toast(self, message: str) -> None:
+        if not message:
+            return
+        root = self._resolve_main_window()
+        if root is not None and hasattr(root, "show_toast"):
+            try:
+                root.show_toast(message)
+                return
+            except Exception:
+                pass
+        toast_overlay = getattr(root, "toast_overlay", None) if root is not None else None
+        if toast_overlay is not None:
+            try:
+                toast_overlay.add_toast(Adw.Toast.new(message))
+            except Exception:
+                pass
+
+    def _on_toolbar_upload_file(self, _toolbar=None) -> None:
+        if not self.is_connected:
+            return
+        panel = self._ensure_session_file_transfer_panel()
+        if panel is not None:
+            panel.prompt_upload_files()
+
+    def _on_toolbar_upload_folder(self, _toolbar=None) -> None:
+        if not self.is_connected:
+            return
+        panel = self._ensure_session_file_transfer_panel()
+        if panel is not None:
+            panel.prompt_upload_folder()
+
+    def _on_toolbar_file_transfer_toggled(self, _toolbar, active: bool) -> None:
+        container = getattr(self, "_session_tools_container", None)
+        if container is None:
+            return
+        if active:
+            panel = self._ensure_session_file_transfer_panel()
+            if panel is not None:
+                container.set_file_transfer_visible(True)
+                panel.ensure_connected()
+        else:
+            container.set_file_transfer_visible(False)
+
+    def _on_toolbar_port_forwarding_toggled(self, _toolbar, active: bool) -> None:
+        container = getattr(self, "_session_tools_container", None)
+        if container is None:
+            return
+        if active:
+            panel = self._ensure_session_forward_panel()
+            if panel is not None:
+                container.set_port_forwarding_visible(True)
+        else:
+            container.set_port_forwarding_visible(False)
+
+    def _on_toolbar_connection_settings(self, _toolbar=None) -> None:
+        root = self._resolve_main_window()
+        conn = getattr(self, "connection", None)
+        if root is not None and conn is not None and hasattr(root, "show_connection_dialog"):
+            try:
+                root.show_connection_dialog(conn)
+            except Exception:
+                logger.error("Failed to open connection settings from toolbar", exc_info=True)
+
+    def open_session_file_transfer_panel(self) -> None:
+        """Open Section B (File Transfer) for this session and sync toolbar."""
+        container = getattr(self, "_session_tools_container", None)
+        if container is None:
+            return
+        panel = self._ensure_session_file_transfer_panel()
+        if panel is not None:
+            container.set_file_transfer_visible(True)
+            panel.ensure_connected()
+
+    def open_session_port_forwarding_panel(self) -> None:
+        """Open Section C (Port Forwarding) for this session and sync toolbar."""
+        container = getattr(self, "_session_tools_container", None)
+        if container is None:
+            return
+        panel = self._ensure_session_forward_panel()
+        if panel is not None:
+            container.set_port_forwarding_visible(True)
+
+    def cleanup_session_tools(self) -> None:
+        """Tear down this session's temporary forwards and SFTP transfer panel."""
+        manager = getattr(self, "_session_forward_manager", None)
+        if manager is not None:
+            try:
+                manager.cleanup_all()
+            except Exception:
+                logger.debug("Session forward cleanup failed", exc_info=True)
+
+        ft_panel = getattr(self, "_session_file_transfer_panel", None)
+        if ft_panel is not None:
+            try:
+                ft_panel.cleanup()
+            except Exception:
+                logger.debug("Session file transfer panel cleanup failed", exc_info=True)
+
+    def _rebuild_outer_layout(self) -> None:
+        """Compose container_box with optional side tools panel and bottom file panel.
+
+        Always keeps ``TerminalWidget`` itself as the Adw.TabPage child so all
+        tab bookkeeping keyed on the page child stays unaffected.
+        """
+        # Remember user's preferred side-panel width before detaching.
+        old_tools_paned = getattr(self, "_tools_paned", None)
+        if old_tools_paned is not None:
+            try:
+                total_w = self.get_width()
+                pos = old_tools_paned.get_position()
+                if total_w > 0 and 0 < pos < total_w:
+                    w = total_w - pos
+                    if 240 <= w <= max(400, total_w - 220):
+                        self._tools_panel_width = w
+            except Exception:
+                pass
+            try:
+                old_tools_paned.set_start_child(None)
+                old_tools_paned.set_end_child(None)
+            except Exception:
+                pass
+            self._tools_paned = None
+
+        old_file_paned = getattr(self, "_file_panel_paned", None)
+        if old_file_paned is not None:
+            try:
+                old_file_paned.set_start_child(None)
+                old_file_paned.set_end_child(None)
+            except Exception:
+                pass
+            self._file_panel_paned = None
+
+        child = self.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            try:
+                self.remove(child)
+            except Exception:
+                pass
+            child = nxt
+
+        for widget in (
+            self.container_box,
+            getattr(self, "_session_tools_container", None),
+            getattr(self, "_file_panel", None),
+        ):
+            if widget is not None and widget.get_parent() is not None:
+                try:
+                    widget.unparent()
+                except Exception:
+                    pass
+
+        primary: Gtk.Widget = self.container_box
+        tools = getattr(self, "_session_tools_container", None)
+        if tools is not None and tools.has_visible_section():
+            hpaned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+            hpaned.set_wide_handle(False)
+            hpaned.set_hexpand(True)
+            hpaned.set_vexpand(True)
+            hpaned.set_shrink_start_child(False)
+            hpaned.set_shrink_end_child(False)
+            hpaned.set_resize_start_child(True)
+            hpaned.set_resize_end_child(False)
+            hpaned.set_start_child(self.container_box)
+            hpaned.set_end_child(tools)
+            self._tools_paned = hpaned
+            primary = hpaned
+
+            def _apply_hpos() -> bool:
+                if self._tools_paned is not hpaned:
+                    return False
+                width = self.get_width()
+                if width <= 0:
+                    return True
+                desired = min(max(320, self._tools_panel_width), max(320, int(width * 0.45)))
+                hpaned.set_position(max(240, width - desired))
+                return False
+
+            if _apply_hpos():
+                GLib.idle_add(_apply_hpos)
+
+        file_panel = getattr(self, "_file_panel", None)
+        if file_panel is not None:
+            vpaned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+            vpaned.set_wide_handle(False)
+            vpaned.set_hexpand(True)
+            vpaned.set_vexpand(True)
+            vpaned.set_shrink_start_child(False)
+            vpaned.set_shrink_end_child(False)
+            vpaned.set_start_child(primary)
+            vpaned.set_end_child(file_panel)
+            self._file_panel_paned = vpaned
+            self.append(vpaned)
+
+            def _apply_vpos() -> bool:
+                if self._file_panel_paned is not vpaned:
+                    return False
+                height = self.get_height()
+                if height <= 0:
+                    return True
+                vpaned.set_position(int(height * 0.55))
+                return False
+
+            if _apply_vpos():
+                GLib.idle_add(_apply_vpos)
+        else:
+            self.append(primary)
+
     # ── files panel (embedded file manager below the terminal) ──────────────
 
     def has_file_panel(self) -> bool:
@@ -819,43 +1209,17 @@ class TerminalWidget(Gtk.Box):
         if self._file_panel is not None:
             self.clear_file_panel()
 
-        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
-        # A wide handle draws two hairlines in libadwaita; the thin one keeps
-        # its larger invisible grab area, so dragging is unaffected.
-        paned.set_wide_handle(False)
-        paned.set_hexpand(True)
-        paned.set_vexpand(True)
-        paned.set_shrink_start_child(False)
-        paned.set_shrink_end_child(False)
-        self.remove(self.container_box)
-        paned.set_start_child(self.container_box)
-        paned.set_end_child(panel)
-        self.append(paned)
-
         self._file_panel = panel
-        self._file_panel_paned = paned
         self._file_panel_teardown = teardown
-
-        def _apply_position() -> bool:
-            if self._file_panel_paned is not paned:
-                return False  # panel was cleared before allocation
-            height = self.get_height()
-            if height <= 0:
-                return True  # not allocated yet — retry on idle
-            paned.set_position(int(height * 0.55))
-            return False
-
-        if _apply_position():
-            GLib.idle_add(_apply_position)
+        self._rebuild_outer_layout()
 
     def clear_file_panel(self) -> None:
         """Remove the files panel and restore the terminal-only layout."""
-        paned = self._file_panel_paned
+        had_panel = self._file_panel is not None or self._file_panel_paned is not None
         teardown = self._file_panel_teardown
         self._file_panel = None
-        self._file_panel_paned = None
         self._file_panel_teardown = None
-        if paned is None:
+        if not had_panel:
             return
         # Dispose the controller while the widget tree is still intact, so the
         # embed's Python 'destroy' handlers never fire during GC (segfault).
@@ -865,12 +1229,7 @@ class TerminalWidget(Gtk.Box):
             except Exception:
                 logger.debug("Files panel teardown failed", exc_info=True)
         try:
-            # set_*_child(None) instead of unparent(): unparenting a Paned
-            # child can silently fail in GTK4 (see split_view._release_paned).
-            paned.set_end_child(None)
-            paned.set_start_child(None)
-            self.remove(paned)
-            self.append(self.container_box)
+            self._rebuild_outer_layout()
         except Exception:
             logger.debug("Files panel layout restore failed", exc_info=True)
 
@@ -2545,6 +2904,9 @@ class TerminalWidget(Gtk.Box):
                     # Emit connection-established if newly connected
                     if not old_connected:
                         GLib.idle_add(self.emit, "connection-established")
+                self._sync_session_toolbar_state(
+                    state_name="connected" if self.is_connected else "connecting"
+                )
 
             elif daemon_state in {
                 TerminalSessionState.OPENING,
@@ -2555,12 +2917,15 @@ class TerminalWidget(Gtk.Box):
                 self.connection_state = self.connection_state.__class__.CONNECTING
                 self.connection_state_reason = f'Daemon: {daemon_state.value}'
                 self._set_connecting_overlay_visible(True)
+                self._sync_session_toolbar_state(state_name="connecting")
 
             elif daemon_state in {TerminalSessionState.FAILED, TerminalSessionState.CLOSED}:
                 self.is_connected = False
                 self.connection_state = self.connection_state.__class__.DISCONNECTED
                 self.connection_state_reason = f'Daemon: {daemon_state.value}'
                 self._set_connecting_overlay_visible(False)
+                self._sync_session_toolbar_state(state_name="disconnected")
+                self.cleanup_session_tools()
 
                 # Emit connection-lost if was connected
                 if old_connected:
@@ -5565,7 +5930,8 @@ class TerminalWidget(Gtk.Box):
             except Exception as e:
                 logger.error(f"Error disconnecting from connection manager: {e}")
 
-        # Disconnect the terminal
+        # Disconnect the terminal and clean up session tools
+        self.cleanup_session_tools()
         self.disconnect()
 
         # Remove custom controllers and disconnect config listeners
@@ -5704,9 +6070,15 @@ class TerminalWidget(Gtk.Box):
             getattr(root, '_is_quitting', False)
         )
 
+        # Always clean up session-owned temporary forwards & SFTP panel on disconnect.
+        self.cleanup_session_tools()
+
         # Handle daemon mode close policy
         if self._daemon_mode and self._daemon_controller:
-            return self._handle_daemon_close(is_quitting)
+            res = self._handle_daemon_close(is_quitting)
+            if not is_quitting:
+                self._sync_session_toolbar_state(state_name="disconnected")
+            return res
 
         if self.is_connected:
             logger.debug(f"Disconnecting SSH session {self.session_id}...")
@@ -6152,12 +6524,33 @@ class TerminalWidget(Gtk.Box):
 
     def get_current_remote_directory(self) -> Optional[str]:
         """
-        Get the current remote directory parsed from the window title.
+        Get the current remote directory parsed from OSC 7 or the window title.
 
         Returns:
             Current remote directory path, or None if not available.
         """
         return getattr(self, '_current_remote_directory', None)
+
+    def get_reliable_remote_directory(self) -> Optional[str]:
+        """Return the remote CWD only when reliably determined (e.g. OSC 7).
+
+        Does not assume that the remote shell working directory is always
+        available; falls back to ``None`` when only uncertain title text or no
+        directory was reported.
+        """
+        raw = getattr(self, '_current_remote_directory', None)
+        if not raw or not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        if not cleaned or '\x00' in cleaned or '\n' in cleaned or '\r' in cleaned:
+            return None
+        # OSC 7 (native CWD URI) is authoritative; otherwise accept only clean
+        # absolute or home-relative POSIX paths without whitespace-only noise.
+        if getattr(self, '_native_cwd_available', False):
+            return cleaned
+        if cleaned == '~' or cleaned.startswith('~/') or cleaned.startswith('/'):
+            return cleaned
+        return None
 
     def _on_selection_changed(self, *_args):
         """Copy-on-select: mirror the terminal selection into the clipboard when
