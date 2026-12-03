@@ -929,6 +929,29 @@ class VTETerminalBackend:
                     palette_colors.append(fallback)
                 palette_colors = palette_colors[:16]
 
+            try:
+                from .noir_crimson_theme import (
+                    NOIR_CRIMSON_TERMINAL_THEME,
+                    is_noir_crimson_theme,
+                    noir_crimson_wallpaper_path,
+                )
+
+                app_theme = (
+                    owner.config.get_setting("app-theme", "default")
+                    if owner.config
+                    else "default"
+                )
+                if (
+                    noir_crimson_wallpaper_path()
+                    and (
+                        is_noir_crimson_theme(app_theme)
+                        or str(theme_name or "").lower() == NOIR_CRIMSON_TERMINAL_THEME
+                    )
+                ):
+                    bg_color.alpha = 0.28
+            except Exception:
+                pass
+
             self.vte.set_colors(fg_color, bg_color, palette_colors)
             highlighter = getattr(owner, "_highlighter", None)
             if highlighter is not None:

@@ -309,6 +309,10 @@ class PyteTerminalView(Gtk.DrawingArea):
                 self._palette.append((0.0, 0.0, 0.0))
         self.queue_draw()
 
+    def set_background_alpha(self, alpha: float) -> None:
+        self._bg_alpha = max(0.0, min(1.0, float(alpha)))
+        self.queue_draw()
+
     def set_cursor_shape(self, shape: str) -> None:
         self._cursor_shape = shape
         self.queue_draw()
@@ -485,7 +489,11 @@ class PyteTerminalView(Gtk.DrawingArea):
 
     def _draw(self, _area, cr, width: int, height: int) -> None:
         self._update_metrics()
-        cr.set_source_rgb(*self._bg)
+        alpha = getattr(self, "_bg_alpha", 1.0)
+        if alpha < 0.999:
+            cr.set_source_rgba(*self._bg, alpha)
+        else:
+            cr.set_source_rgb(*self._bg)
         cr.paint()
         cr.translate(_PAD_X, _PAD_Y)
 
@@ -1005,6 +1013,32 @@ class PyteTerminalBackend:
     def apply_theme(self, theme_name: Optional[str] = None) -> None:
         fg, bg, cursor, palette, font = resolve_theme(self.owner, theme_name)
         self.view.set_colors(fg, bg, palette, cursor)
+        alpha = 1.0
+        try:
+            from .noir_crimson_theme import (
+                NOIR_CRIMSON_TERMINAL_THEME,
+                is_noir_crimson_theme,
+                noir_crimson_wallpaper_path,
+            )
+
+            cfg = getattr(self.owner, "config", None)
+            app_theme = cfg.get_setting("app-theme", "default") if cfg else "default"
+            eff_term = (
+                theme_name
+                if theme_name is not None
+                else (cfg.get_setting("terminal.theme", "default") if cfg else "default")
+            )
+            if (
+                noir_crimson_wallpaper_path()
+                and (
+                    is_noir_crimson_theme(app_theme)
+                    or str(eff_term or "").lower() == NOIR_CRIMSON_TERMINAL_THEME
+                )
+            ):
+                alpha = 0.24
+        except Exception:
+            alpha = 1.0
+        self.view.set_background_alpha(alpha)
         highlighter = getattr(self.owner, "_highlighter", None)
         if highlighter is not None:
             highlighter.set_theme(bg, palette)
