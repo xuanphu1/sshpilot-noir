@@ -8209,7 +8209,7 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         self._transfers_quit_answered = False
         if not transfers_answered:
             from . import file_manager_window as fmw
-            count = fmw.running_transfer_count_everywhere()
+            count = fmw.running_transfer_count_everywhere() + self._running_session_transfer_count()
             if count:
                 def _quit_anyway():
                     self._transfers_quit_answered = True
@@ -8285,6 +8285,42 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         except Exception:
             logger.debug("Could not mark the quit for file managers", exc_info=True)
 
+    def _running_session_transfer_count(self) -> int:
+        """Count active uploads/downloads across all per-session File Transfer panels."""
+        total = 0
+        for terms in getattr(self, 'connection_to_terminals', {}).values():
+            for term in terms:
+                panel = getattr(term, '_session_file_transfer_panel', None)
+                if panel is not None and hasattr(panel, 'active_transfer_count'):
+                    try:
+                        total += int(panel.active_transfer_count() or 0)
+                    except Exception:
+                        pass
+        return total
+
+    def _cleanup_all_session_tools(self) -> None:
+        """Tear down all session-owned temporary forwards and SFTP panels."""
+        registry = getattr(self, 'session_forward_registry', None)
+        if registry is not None:
+            try:
+                registry.cleanup_all()
+            except Exception:
+                logger.debug("Session forward registry cleanup failed", exc_info=True)
+        for terms in list(getattr(self, 'connection_to_terminals', {}).values()):
+            for term in list(terms):
+                if hasattr(term, 'cleanup_session_tools'):
+                    try:
+                        term.cleanup_session_tools()
+                    except Exception:
+                        pass
+        fwd_ctrl = getattr(self, '_forward_service_controller', None)
+        if fwd_ctrl is not None:
+            try:
+                fwd_ctrl.close()
+            except Exception:
+                pass
+            self._forward_service_controller = None
+
     def _proceed_with_confirmed_quit(self) -> None:
         """Quit through the verified-teardown path whenever a daemon exists.
 
@@ -8294,6 +8330,7 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         sshPilot started is still running. Without a daemon there is nothing
         to verify and the plain shutdown applies.
         """
+        self._cleanup_all_session_tools()
         if getattr(self, "client", None) is not None:
             from .daemon_quit_policy import apply_terminate_all
 

@@ -2111,6 +2111,10 @@ class TerminalWidget(Gtk.Box):
         # force_tty forces a remote TTY allocation (-t) so interactive commands
         # like `docker exec -it` get a PTY on the far side.
         try:
+            self._sync_session_toolbar_state(state_name="connecting")
+            ft_panel = getattr(self, "_session_file_transfer_panel", None)
+            if ft_panel is not None and hasattr(ft_panel, "reset_for_reconnect"):
+                ft_panel.reset_for_reconnect()
             from .daemon_interaction_dialogs import DaemonInteractionDialogs
             from .terminal_session_controller import DaemonTerminalSessionController
 
@@ -2183,6 +2187,10 @@ class TerminalWidget(Gtk.Box):
     ):
         """Attach this view to an existing daemon session without opening a new one."""
         try:
+            self._sync_session_toolbar_state(state_name="connecting")
+            ft_panel = getattr(self, "_session_file_transfer_panel", None)
+            if ft_panel is not None and hasattr(ft_panel, "reset_for_reconnect"):
+                ft_panel.reset_for_reconnect()
             from .daemon_interaction_dialogs import DaemonInteractionDialogs
             from .terminal_session_controller import (
                 DaemonTerminalSessionController,
@@ -5856,6 +5864,7 @@ class TerminalWidget(Gtk.Box):
             logger.info("Connection settings updated, waiting for user confirmation to reconnect...")
             # Just update our connection reference, don't reconnect automatically
             self.connection = connection
+            self._sync_session_toolbar_state()
 
     def _get_terminal_pid(self):
         """Get the PID of the terminal's child process"""

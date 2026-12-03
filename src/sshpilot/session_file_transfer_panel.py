@@ -1652,6 +1652,12 @@ class SessionFileTransferPanel(Gtk.Box):
 
     # -- Cleanup -------------------------------------------------------------
 
+    def reset_for_reconnect(self) -> None:
+        """Allow this panel to reconnect cleanly after its terminal reconnects."""
+        self._cleaned_up = False
+        self._sftp_connected = False
+        self._sftp_connecting = False
+
     def cleanup(self) -> None:
         """Cancel active transfers and cleanly close/detach the SFTP backend."""
         if self._cleaned_up:

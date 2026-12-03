@@ -922,6 +922,12 @@ class WindowTabsMixin:
         path.
         """
         try:
+            if hasattr(terminal, 'cleanup_session_tools'):
+                terminal.cleanup_session_tools()
+        except Exception:
+            logger.debug("Failed to clean up session tools during embedded terminal cleanup",
+                         exc_info=True)
+        try:
             if hasattr(terminal, 'clear_file_panel'):
                 terminal.clear_file_panel()
         except Exception:
@@ -2215,6 +2221,11 @@ class WindowTabsMixin:
         try:
             if hasattr(page, 'get_child'):
                 child = page.get_child()
+                if hasattr(child, 'cleanup_session_tools'):
+                    try:
+                        child.cleanup_session_tools()
+                    except Exception:
+                        logger.debug('Session tools teardown on detach failed', exc_info=True)
                 if child in self.terminal_to_connection:
                     connection = self.terminal_to_connection.get(child)
                     detached_connection = connection
@@ -2633,6 +2644,11 @@ class WindowTabsMixin:
             
             # Focus the terminal when tab is selected
             if _is_terminal_widget(child):
+                if hasattr(child, '_sync_session_toolbar_state'):
+                    try:
+                        child._sync_session_toolbar_state()
+                    except Exception:
+                        logger.debug('Session toolbar sync on tab switch failed', exc_info=True)
                 # Use a small delay to ensure the widget is fully visible
                 def _focus_on_tab_switch():
                     try:
