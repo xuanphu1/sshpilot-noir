@@ -549,6 +549,7 @@ class SessionFileTransferPanel(Gtk.Box):
         self._sftp_manager = None
         self._sftp_connected = False
         self._sftp_connecting = False
+        self._connect_generation: int = 0
         self._pending_after_connect: List[Callable[[], None]] = []
 
         self._current_remote_dir: str = "~"
@@ -866,38 +867,72 @@ class SessionFileTransferPanel(Gtk.Box):
             except Exception:
                 pass
 
+    def _is_sftp_backend_ready(self) -> bool:
+        manager = self._sftp_manager
+        if not self._sftp_connected or manager is None:
+            return False
+        is_connected = getattr(manager, "is_connected", None)
+        if callable(is_connected):
+            try:
+                return bool(is_connected())
+            except Exception:
+                return False
+        return True
+
     def ensure_connected(self, *, force: bool = False) -> None:
         """Open (or reuse) the daemon SFTP service for this SSH session."""
         if self._cleaned_up:
             return
-        if self._sftp_connected and self._sftp_manager is not None and not force:
+        if self._is_sftp_backend_ready() and not force:
             return
         if self._sftp_connecting and not force:
             return
 
-        if force and self._sftp_manager is not None:
-            try:
-                self._sftp_manager.close()
-            except Exception:
-                pass
+        # Close any previous (non-ready or force-replaced) manager so its late
+        # signals cannot race with the newly opened SFTP service.
+        if self._sftp_manager is not None:
+            old_manager = self._sftp_manager
             self._sftp_manager = None
             self._sftp_connected = False
+            try:
+                old_manager.close()
+            except Exception:
+                pass
+        else:
+            self._sftp_connected = False
+
+        # Mark connecting BEFORE any asynchronous secret-unlock check so
+        # back-to-back calls (e.g. opening the File Transfer panel and
+        # submitting the first upload in the same tick) coalesce into a single
+        # SFTP connection instead of spawning two competing services.
+        self._sftp_connecting = True
+        self._connect_generation += 1
+        generation = self._connect_generation
+        self._browser_stack.set_visible_child_name("loading")
 
         win = self._main_window()
         terminal_manager = getattr(win, "terminal_manager", None) if win else None
         if (
             terminal_manager is not None
             and hasattr(terminal_manager, "_maybe_unlock_secrets_then")
-            and terminal_manager._maybe_unlock_secrets_then(
-                lambda: self._connect_sftp_backend()
-            )
         ):
-            return
+            try:
+                deferred = bool(
+                    terminal_manager._maybe_unlock_secrets_then(
+                        lambda gen=generation: self._connect_sftp_backend(gen)
+                    )
+                )
+            except Exception:
+                deferred = False
+            if deferred:
+                return
 
-        self._connect_sftp_backend()
+        self._connect_sftp_backend(generation)
 
-    def _connect_sftp_backend(self) -> None:
+    def _connect_sftp_backend(self, generation: Optional[int] = None) -> None:
         if self._cleaned_up:
+            return
+        if generation is not None and generation != self._connect_generation:
             return
         self._sftp_connecting = True
         self._browser_stack.set_visible_child_name("loading")
@@ -907,6 +942,9 @@ class SessionFileTransferPanel(Gtk.Box):
         except Exception as exc:
             self._sftp_connecting = False
             self._sftp_connected = False
+            self._fail_pending_queued_transfers(
+                _("Unable to start SFTP: {error}").format(error=exc)
+            )
             self._browser_error_lbl.set_text(
                 _("Unable to start SFTP: {error}").format(error=exc)
             )
@@ -925,6 +963,8 @@ class SessionFileTransferPanel(Gtk.Box):
             manager.connect_to_server()
         except Exception as exc:
             self._sftp_connecting = False
+            self._sftp_connected = False
+            self._fail_pending_queued_transfers(str(exc) or _("SFTP connection failed"))
             self._browser_error_lbl.set_text(str(exc))
             self._browser_stack.set_visible_child_name("error")
 
@@ -960,7 +1000,25 @@ class SessionFileTransferPanel(Gtk.Box):
             parent_widget=win or self,
         )
 
-    def _on_sftp_connected(self, _manager) -> None:
+    def _fail_pending_queued_transfers(self, error_message: str) -> None:
+        self._pending_after_connect.clear()
+        changed = False
+        for tid in list(self._transfer_order):
+            rec = self._transfers.get(tid)
+            if rec is not None and rec.status is SessionTransferStatus.QUEUED:
+                self._transfers[tid] = rec.with_updates(
+                    status=SessionTransferStatus.FAILED,
+                    speed_bps=0.0,
+                    eta_seconds=None,
+                    error_message=error_message or _("SFTP connection failed"),
+                )
+                changed = True
+        if changed:
+            self._render_transfer_queue()
+
+    def _on_sftp_connected(self, manager) -> None:
+        if self._cleaned_up or manager is not self._sftp_manager:
+            return
         self._sftp_connecting = False
         self._sftp_connected = True
 
@@ -982,18 +1040,25 @@ class SessionFileTransferPanel(Gtk.Box):
             except Exception:
                 logger.debug("Deferred SFTP action failed", exc_info=True)
 
-    def _on_sftp_connection_error(self, _manager, message: str) -> None:
+    def _on_sftp_connection_error(self, manager, message: str) -> None:
+        if self._cleaned_up or manager is not self._sftp_manager:
+            return
         self._sftp_connecting = False
         self._sftp_connected = False
-        self._browser_error_lbl.set_text(message or _("SFTP connection failed"))
+        err = message or _("SFTP connection failed")
+        self._browser_error_lbl.set_text(err)
         self._browser_stack.set_visible_child_name("error")
-        self._pending_after_connect.clear()
+        self._fail_pending_queued_transfers(err)
 
-    def _on_sftp_operation_error(self, _manager, message: str) -> None:
+    def _on_sftp_operation_error(self, manager, message: str) -> None:
+        if self._cleaned_up or manager is not self._sftp_manager:
+            return
         if message:
             self._notify_toast(message)
 
-    def _on_sftp_directory_loaded(self, _manager, path: str, entries: list) -> None:
+    def _on_sftp_directory_loaded(self, manager, path: str, entries: list) -> None:
+        if self._cleaned_up or manager is not self._sftp_manager:
+            return
         if path:
             self._current_remote_dir = path
             self._path_entry.set_text(path)
@@ -1044,13 +1109,13 @@ class SessionFileTransferPanel(Gtk.Box):
         self._path_entry.set_text(target)
         if remember and is_valid_remote_directory(target):
             self._last_selected_remote_dir = target
-        if self._sftp_connected and self._sftp_manager is not None:
+        if self._is_sftp_backend_ready():
             self._sftp_manager.listdir(target)
         else:
             self.ensure_connected()
 
     def refresh_directory(self) -> None:
-        if self._sftp_connected and self._sftp_manager is not None:
+        if self._is_sftp_backend_ready():
             self._sftp_manager.listdir(self._current_remote_dir)
         else:
             self.ensure_connected()
@@ -1103,7 +1168,7 @@ class SessionFileTransferPanel(Gtk.Box):
             self._prompt_download_entries([(row.full_path, False)])
 
     def _on_mkdir_clicked(self, _btn) -> None:
-        if not self._sftp_connected or self._sftp_manager is None:
+        if not self._is_sftp_backend_ready():
             self.ensure_connected()
             return
         _show_text_input_dialog(
@@ -1361,7 +1426,7 @@ class SessionFileTransferPanel(Gtk.Box):
         def _launch() -> None:
             self._launch_transfer_on_sftp(tid)
 
-        if self._sftp_connected and self._sftp_manager is not None:
+        if self._is_sftp_backend_ready():
             _launch()
         else:
             self._pending_after_connect.append(_launch)
@@ -1373,12 +1438,13 @@ class SessionFileTransferPanel(Gtk.Box):
         record = self._transfers.get(tid)
         if record is None or record.status is SessionTransferStatus.CANCELLED:
             return
-        if self._sftp_manager is None:
-            self._transfers[tid] = record.with_updates(
-                status=SessionTransferStatus.FAILED,
-                error_message=_("SFTP backend is not connected."),
+        if not self._is_sftp_backend_ready():
+            # Wait for the SFTP service to reach READY instead of invoking
+            # transfer_batch while opening or reconnecting.
+            self._pending_after_connect.append(
+                lambda transfer_id=tid: self._launch_transfer_on_sftp(transfer_id)
             )
-            self._render_transfer_queue()
+            self.ensure_connected()
             return
 
         api_direction = (
@@ -1409,8 +1475,10 @@ class SessionFileTransferPanel(Gtk.Box):
         future.add_done_callback(_on_done)
 
     def _on_sftp_progress_bytes(
-        self, _manager, bytes_done, bytes_total, progress_key
+        self, manager, bytes_done, bytes_total, progress_key
     ) -> None:
+        if self._cleaned_up or manager is not self._sftp_manager:
+            return
         tid = self._progress_key_to_tid.get(str(progress_key))
         if not tid:
             return
@@ -1438,8 +1506,10 @@ class SessionFileTransferPanel(Gtk.Box):
         )
 
     def _on_sftp_progress_items(
-        self, _manager, items_done, items_total, progress_key
+        self, manager, items_done, items_total, progress_key
     ) -> None:
+        if self._cleaned_up or manager is not self._sftp_manager:
+            return
         tid = self._progress_key_to_tid.get(str(progress_key))
         if not tid:
             return
@@ -1655,15 +1725,24 @@ class SessionFileTransferPanel(Gtk.Box):
 
     def reset_for_reconnect(self) -> None:
         """Allow this panel to reconnect cleanly after its terminal reconnects."""
+        self._connect_generation += 1
         self._cleaned_up = False
         self._sftp_connected = False
         self._sftp_connecting = False
+        manager = self._sftp_manager
+        self._sftp_manager = None
+        if manager is not None:
+            try:
+                manager.close()
+            except Exception:
+                pass
 
     def cleanup(self) -> None:
         """Cancel active transfers and cleanly close/detach the SFTP backend."""
         if self._cleaned_up:
             return
         self._cleaned_up = True
+        self._connect_generation += 1
 
         if self._tick_source_id is not None:
             try:

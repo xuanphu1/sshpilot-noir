@@ -440,3 +440,123 @@ def test_session_file_transfer_panel_upload_download_cancel_retry_and_fs_ops(tmp
     panel.cleanup()
     assert fake_sftp.closed is True
     assert hashlib.sha256(cfg.read_bytes()).hexdigest() == cfg_hash_before
+
+
+def test_first_upload_coalesces_async_sftp_connect_and_waits_for_ready(tmp_path):
+    """Regression test: first upload before SFTP is connected must not open two
+    competing SFTP services or fail with 'The SFTP service is not ready'."""
+    local_file = tmp_path / "x11vnc.deb"
+    local_file.write_bytes(b"deb-payload")
+
+    class _StrictAsyncSftpManager(_FakeSftpManager):
+        def is_connected(self) -> bool:
+            return bool(self.connected and not self.closed)
+
+        def connect_to_server(self, password=None) -> None:
+            # Stay in 'opening' state until finish_connect() fires.
+            self.connected = False
+
+        def finish_connect(self) -> None:
+            self.connected = True
+            self.emit("connected")
+
+        def listdir(self, path: str) -> None:
+            if not self.is_connected():
+                raise OSError("The SFTP service is not ready")
+            super().listdir(path)
+
+        def transfer_batch(self, direction: TransferDirection, items) -> Future:
+            if not self.is_connected():
+                fut: Future = Future()
+                fut.set_exception(OSError("The SFTP service is not ready"))
+                return fut
+            return super().transfer_batch(direction, items)
+
+    created_managers: List[_StrictAsyncSftpManager] = []
+    unlock_callbacks: List[object] = []
+
+    class _FakeMainWindow(Gtk.Window):
+        def __init__(self) -> None:
+            super().__init__()
+            self.terminal_manager = types.SimpleNamespace(
+                _maybe_unlock_secrets_then=self._defer_unlock
+            )
+
+        def _defer_unlock(self, retry) -> bool:
+            unlock_callbacks.append(retry)
+            return True
+
+    fake_win = _FakeMainWindow()
+    panel_holder: dict = {}
+
+    terminal_stub = types.SimpleNamespace(
+        get_reliable_remote_directory=lambda: None,
+        open_session_file_transfer_panel=lambda: panel_holder["panel"].ensure_connected(),
+    )
+    conn_stub = types.SimpleNamespace(
+        id="hl-t52",
+        nickname="hl-t52",
+        hostname="hl.t52.c4i.vn",
+        username="vq2",
+        port=22,
+        protocol="ssh",
+    )
+
+    def _factory():
+        mgr = _StrictAsyncSftpManager()
+        created_managers.append(mgr)
+        return mgr
+
+    panel = SessionFileTransferPanel(
+        terminal=terminal_stub,
+        connection=conn_stub,
+        main_window_provider=lambda: fake_win,
+        sftp_manager_factory=_factory,
+    )
+    panel_holder["panel"] = panel
+
+    # Trigger first upload directly (opens panel + submits transfer in one tick).
+    panel.start_upload_paths([str(local_file)], explicit_remote_dir="~")
+
+    # Back-to-back ensure_connected() calls must coalesce into ONE unlock/open.
+    assert len(unlock_callbacks) == 1
+    assert len(created_managers) == 0
+    recs = panel.list_transfers()
+    assert len(recs) == 1
+    assert recs[0].status is SessionTransferStatus.QUEUED
+
+    # Unlock check completes -> opens exactly one SFTP manager, still opening.
+    for cb in list(unlock_callbacks):
+        cb()
+    assert len(created_managers) == 1
+    assert created_managers[0].is_connected() is False
+    assert len(created_managers[0].batches) == 0
+    assert panel.list_transfers()[0].status is SessionTransferStatus.QUEUED
+
+    # Once SFTP reaches READY, the queued upload starts automatically without failing.
+    created_managers[0].finish_connect()
+    _pump_glib()
+    assert len(created_managers[0].batches) == 1
+    direction, items, fut = created_managers[0].batches[0]
+    assert direction is TransferDirection.UPLOAD
+    assert items == [(str(local_file), "~/x11vnc.deb", False)]
+    assert panel.list_transfers()[0].status is SessionTransferStatus.RUNNING
+
+    fut.set_result(TransferBatchResult(items_total=1, items_done=1))
+    _pump_glib()
+    assert panel.list_transfers()[0].status is SessionTransferStatus.COMPLETED
+
+    # Also verify queued transfer fails cleanly if SFTP connection fails.
+    panel.ensure_connected(force=True)
+    assert len(unlock_callbacks) == 2
+    unlock_callbacks[-1]()
+    assert len(created_managers) == 2
+    panel.start_upload_paths([str(local_file)], explicit_remote_dir="~")
+    assert panel.list_transfers()[0].status is SessionTransferStatus.QUEUED
+    created_managers[1].emit("connection-error", "Auth refused")
+    _pump_glib()
+    assert panel.list_transfers()[0].status is SessionTransferStatus.FAILED
+    assert "Auth refused" in panel.list_transfers()[0].error_message
+
+    panel.cleanup()
+    fake_win.destroy()
