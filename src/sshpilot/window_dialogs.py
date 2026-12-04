@@ -14,6 +14,7 @@ that historically imported them from there.
 
 import logging
 import os
+import sys
 import threading
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -363,17 +364,51 @@ def bind_pre_command_status(scope_id, setter, *, on_output=None) -> Callable[[],
     return _unbind
 
 
-def present_for_modal_dialog(window: Gtk.Window) -> None:
-    """Raise *window* before showing a modal child so it stacks on top (Wayland).
+def safe_unminimize_window(window: Gtk.Window) -> None:
+    """Restore *window* only when it is actually minimized.
 
-    Calls ``unminimize()`` and ``present()`` on *window*. Always invoke this on
-    the parent returned by :func:`resolve_app_modal_parent` immediately before
-    presenting a modal dialog.
+    On Windows (GTK 4 Win32 backend), calling ``Gtk.Window.unminimize()``
+    unconditionally calls ``ShowWindow(hwnd, SW_RESTORE)``, which un-maximizes
+    a maximized window and shrinks it back to its unmaximized size whenever a
+    modal dialog opens. Never call ``unminimize()`` while maximized, and on
+    Windows check ``Gdk.ToplevelState.MINIMIZED`` first.
     """
+    try:
+        if hasattr(window, "is_maximized") and window.is_maximized():
+            return
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        minimized = False
+        try:
+            surface = window.get_surface()
+            if surface is not None and hasattr(surface, "get_state"):
+                minimized = bool(surface.get_state() & Gdk.ToplevelState.MINIMIZED)
+        except Exception:
+            minimized = False
+        if not minimized:
+            return
     try:
         window.unminimize()
     except Exception:
         pass
+
+
+def present_for_modal_dialog(window: Gtk.Window) -> None:
+    """Raise *window* before showing a modal child so it stacks on top (Wayland).
+
+    Restores *window* only if minimized (never un-maximizing on Windows) and
+    presents it. Always invoke this on the parent returned by
+    :func:`resolve_app_modal_parent` immediately before presenting a modal
+    dialog.
+    """
+    safe_unminimize_window(window)
+    if sys.platform == "win32":
+        try:
+            if hasattr(window, "is_active") and window.is_active():
+                return
+        except Exception:
+            pass
     try:
         window.present()
     except Exception as exc:
@@ -547,6 +582,7 @@ def _show_password_passphrase_dialog(
     main_loop = GLib.MainLoop()
     done = [False]
 
+    custom_body_provided = body is not None
     if heading is None:
         if prompt_type == "passphrase":
             heading = _("Passphrase Required")
@@ -613,6 +649,24 @@ def _show_password_passphrase_dialog(
     icon.set_pixel_size(48)
     icon.set_halign(Gtk.Align.CENTER)
 
+    target_identity = ""
+    if prompt_type == "password":
+        if display_name and display_name.strip():
+            target_identity = display_name.strip()
+        elif username and host:
+            target_identity = f"{username}@{host}"
+        elif host:
+            target_identity = str(host)
+
+    target_label = None
+    if target_identity and target_identity != heading:
+        target_label = Gtk.Label(label=target_identity)
+        target_label.set_wrap(True)
+        target_label.set_selectable(True)
+        target_label.set_justify(Gtk.Justification.CENTER)
+        target_label.set_halign(Gtk.Align.CENTER)
+        target_label.add_css_class("title-4")
+
     body_label = Gtk.Label(label=body)
     body_label.set_wrap(True)
     body_label.set_justify(Gtk.Justification.CENTER)
@@ -628,12 +682,14 @@ def _show_password_passphrase_dialog(
 
     persists_secrets = _secrets_persist_for(parent_window)
 
-    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
     content.set_margin_top(18)
     content.set_margin_bottom(24)
     content.set_margin_start(24)
     content.set_margin_end(24)
     content.append(icon)
+    if target_label is not None:
+        content.append(target_label)
     content.append(body_label)
     content.append(group)
     if allow_store and persists_secrets:

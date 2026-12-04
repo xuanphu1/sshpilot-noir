@@ -929,6 +929,7 @@ class VTETerminalBackend:
                     palette_colors.append(fallback)
                 palette_colors = palette_colors[:16]
 
+            noir_vte_active = False
             try:
                 from .noir_crimson_theme import (
                     NOIR_CRIMSON_TERMINAL_THEME,
@@ -949,8 +950,18 @@ class VTETerminalBackend:
                     )
                 ):
                     bg_color.alpha = 0.28
+                    noir_vte_active = True
             except Exception:
                 pass
+            cbox = getattr(owner, "container_box", None)
+            if cbox is not None:
+                try:
+                    if noir_vte_active:
+                        cbox.add_css_class("noir-vte-backdrop")
+                    else:
+                        cbox.remove_css_class("noir-vte-backdrop")
+                except Exception:
+                    pass
 
             self.vte.set_colors(fg_color, bg_color, palette_colors)
             highlighter = getattr(owner, "_highlighter", None)

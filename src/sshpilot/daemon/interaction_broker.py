@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import json
 import logging
 import os
@@ -477,6 +478,11 @@ class InteractionBroker:
             effective = {}
         hostname = effective.get("hostname", spec.hostname)
         username = effective.get("user", spec.username)
+        if not username:
+            try:
+                username = getpass.getuser() or ""
+            except Exception:
+                username = ""
         try:
             port = int(effective.get("port", spec.port))
         except (TypeError, ValueError):
@@ -777,6 +783,11 @@ class InteractionBroker:
             # Probe with the same sanitized environment as the SSH child.
             # Only the broker-private askpass variables are added later.
             probe_env = dict(environment or os.environ)
+            run_kwargs = {}
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0x08000000
+                )
             completed = subprocess.run(
                 (*probe, "-G", target),
                 stdin=subprocess.DEVNULL,
@@ -786,6 +797,7 @@ class InteractionBroker:
                 timeout=5,
                 text=True,
                 env=probe_env,
+                **run_kwargs,
             )
         except (OSError, subprocess.SubprocessError):
             return []

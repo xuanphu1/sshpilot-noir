@@ -83,7 +83,6 @@ tabbar .box {
 tabbar tab {
     color: #8E97A6;
     border-radius: 8px;
-    transition: background-color 150ms ease, color 150ms ease;
 }
 
 tabbar tab:hover {
@@ -104,7 +103,6 @@ tabbar tab:selected {
 
 .navigation-sidebar row {
     border-radius: 8px;
-    transition: background-color 120ms ease;
 }
 
 .navigation-sidebar row:hover {
@@ -130,7 +128,7 @@ tabbar tab:selected {
 .session-section-card {
     background-color: #101218;
     border: 1px solid rgba(255, 255, 255, 0.08);
-    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+    box-shadow: none;
 }
 
 .terminal-bg {
@@ -301,25 +299,13 @@ def _build_noir_crimson_css() -> str:
     uri = Path(wallpaper).resolve().as_uri()
     wallpaper_css = f"""
 /* === Blurred Atmospheric Suit & Crimson Tie Backdrop === */
-.startpage {{
+/* Painted once on the static Start page (and only on VTE cards via
+   .noir-vte-backdrop). Built-in pyte/libvterm terminals pre-render a cached
+   opaque Cairo surface so Windows & Linux never alpha-composite stacked
+   full-screen CSS wallpapers on every frame. */
+.startpage,
+.noir-vte-backdrop {{
     background-color: #07080B;
-    background-image: url("{uri}");
-    background-size: cover;
-    background-position: center;
-    background-repeat: no-repeat;
-}}
-
-.content-pane,
-.terminal-bg {{
-    background-color: #07080B;
-    background-image: url("{uri}");
-    background-size: cover;
-    background-position: center;
-    background-repeat: no-repeat;
-}}
-
-.terminal-card {{
-    background-color: rgba(8, 9, 13, 0.72);
     background-image: url("{uri}");
     background-size: cover;
     background-position: center;
@@ -327,12 +313,12 @@ def _build_noir_crimson_css() -> str:
 }}
 
 .session-section-card {{
-    background-color: rgba(14, 16, 22, 0.86);
+    background-color: #0E1016;
 }}
 
 .rtfwd-card,
 .sft-xfer-card {{
-    background-color: rgba(20, 23, 31, 0.88);
+    background-color: #14171F;
 }}
 """
     return NOIR_CRIMSON_CSS + "\n" + wallpaper_css

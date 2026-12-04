@@ -441,7 +441,12 @@ class DaemonInteractionDialogs:
                 key_display_name=prompt.key_display_name
             )
         elif isinstance(prompt, ChallengePrompt):
-            heading = _("SSH authentication challenge")
+            conn_label = str(getattr(summary, "connection_id", "") or "").strip()
+            heading = (
+                _("Authentication for {target}").format(target=conn_label)
+                if conn_label
+                else _("SSH authentication challenge")
+            )
         elif isinstance(prompt, PresencePrompt):
             heading = _("Security key required")
         elif isinstance(prompt, ConfirmationPrompt):
@@ -672,14 +677,28 @@ class DaemonInteractionDialogs:
         # prepare it for modal presentation because this call uses the shared
         # helper's parent_window escape hatch.
         present_for_modal_dialog(parent)
+        target_display = (
+            f"{prompt.username}@{prompt.hostname}"
+            if prompt.username and prompt.username != "unknown"
+            else str(prompt.hostname or summary.connection_id or "")
+        )
+        attempt = int(getattr(prompt, "attempt", 1) or 1)
+        retry_note = (
+            _("Authentication failed — enter the password for {target} again.").format(
+                target=target_display
+            )
+            if attempt > 1 and target_display
+            else None
+        )
         self._run_remember_dialog(
             summary,
             offer_session=self._supports_session_secrets(),
             show_dialog=lambda **options: show_ssh_password_dialog(
                 parent_window=parent,
-                display_name=f"{prompt.username}@{prompt.hostname}",
+                display_name=target_display,
                 host=prompt.hostname,
                 username=prompt.username,
+                body=retry_note,
                 allow_store=bool(prompt.can_remember),
                 store_label=_("Remember password"),
                 **options,

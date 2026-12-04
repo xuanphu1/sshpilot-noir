@@ -8494,10 +8494,9 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         (TERMINATE). Local-terminal jobs keep their own Cancel / Quit Anyway
         prompt.
         """
-        try:
-            self.unminimize()
-        except Exception as e:
-            logger.debug(f"Failed to unminimize window: {e}")
+        from .window_dialogs import safe_unminimize_window
+
+        safe_unminimize_window(self)
         try:
             self.present()
         except Exception as e:
@@ -8529,10 +8528,7 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
                         if decision is DaemonQuitDecision.TERMINATE_ALL:
                             apply_terminate_all(self)
                         else:
-                            try:
-                                self.unminimize()
-                            except Exception:
-                                pass
+                            safe_unminimize_window(self)
                             try:
                                 self.present()
                             except Exception:
@@ -8619,10 +8615,9 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
                 # Cancel / dismissed: the user is staying in the app, so bring
                 # the main window to the front. The button click provided a
                 # valid activation token, so present() is honored on Wayland.
-                try:
-                    self.unminimize()
-                except Exception as e:
-                    logger.debug(f"Failed to unminimize window: {e}")
+                from .window_dialogs import safe_unminimize_window
+
+                safe_unminimize_window(self)
                 try:
                     self.present()
                 except Exception as e:

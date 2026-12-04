@@ -23,6 +23,34 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GLib, GObject, Gtk, Pango, PangoCairo  # noqa: E402
 
+try:
+    import cairo as _cairo
+except Exception:  # pragma: no cover - optional in headless stubs
+    _cairo = None
+
+_WALLPAPER_SURFACE_CACHE: dict[str, Any] = {}
+
+
+def _load_wallpaper_surface(path: str):
+    """Decode *path* once into a reusable Cairo ImageSurface via Gdk.Texture."""
+    if not path or _cairo is None:
+        return None
+    if path in _WALLPAPER_SURFACE_CACHE:
+        return _WALLPAPER_SURFACE_CACHE[path]
+    surface = None
+    try:
+        tex = Gdk.Texture.new_from_filename(path)
+        w, h = tex.get_width(), tex.get_height()
+        if w > 0 and h > 0:
+            surf = _cairo.ImageSurface(_cairo.FORMAT_ARGB32, w, h)
+            tex.download(surf.get_data(), surf.get_stride())
+            surf.mark_dirty()
+            surface = surf
+    except Exception:
+        surface = None
+    _WALLPAPER_SURFACE_CACHE[path] = surface
+    return surface
+
 from .terminal_model_common import (  # noqa: E402
     SynchronizedOutput,
     is_console_host_title,
@@ -185,6 +213,12 @@ class PyteTerminalView(Gtk.DrawingArea):
         self._metrics_dirty = True
         self._fg: Rgb = (0.0, 0.0, 0.0)
         self._bg: Rgb = (1.0, 1.0, 1.0)
+        self._bg_alpha: float = 1.0
+        self._wallpaper_path: Optional[str] = None
+        self._bg_surface: Any = None
+        self._bg_surface_key: Optional[tuple] = None
+        self._font_cache: dict[tuple[bool, bool], Pango.FontDescription] = {}
+        self._pango_layout: Optional[Pango.Layout] = None
         self._cursor_rgb: Rgb = (0.0, 0.0, 0.0)
         self._palette = [_parse_rgb(c) for c in _DEFAULT_PALETTE]
         self._cursor_shape = "block"
@@ -288,12 +322,14 @@ class PyteTerminalView(Gtk.DrawingArea):
         if font_desc is None:
             return
         self._font_desc = font_desc.copy()
+        self._font_cache.clear()
         self._metrics_dirty = True
         self._recompute_grid()
         self.queue_draw()
 
     def set_font_scale(self, scale: float) -> None:
         self._font_scale = max(0.25, min(4.0, float(scale)))
+        self._font_cache.clear()
         self._metrics_dirty = True
         self._recompute_grid()
         self.queue_draw()
@@ -303,6 +339,8 @@ class PyteTerminalView(Gtk.DrawingArea):
 
     def set_colors(self, fg: Rgb, bg: Rgb, palette: Optional[Sequence[Rgb]], cursor: Rgb) -> None:
         self._fg, self._bg, self._cursor_rgb = fg, bg, cursor
+        self._bg_surface = None
+        self._bg_surface_key = None
         if palette:
             self._palette = list(palette)[:16]
             while len(self._palette) < 16:
@@ -311,6 +349,19 @@ class PyteTerminalView(Gtk.DrawingArea):
 
     def set_background_alpha(self, alpha: float) -> None:
         self._bg_alpha = max(0.0, min(1.0, float(alpha)))
+        self._bg_surface = None
+        self._bg_surface_key = None
+        self.queue_draw()
+
+    def set_wallpaper(self, path: Optional[str], tint_alpha: float = 0.24) -> None:
+        new_path = str(path) if path else None
+        new_alpha = max(0.0, min(1.0, float(tint_alpha)))
+        if new_path == self._wallpaper_path and abs(new_alpha - self._bg_alpha) < 1e-4:
+            return
+        self._wallpaper_path = new_path
+        self._bg_alpha = new_alpha if new_path else 1.0
+        self._bg_surface = None
+        self._bg_surface_key = None
         self.queue_draw()
 
     def set_cursor_shape(self, shape: str) -> None:
@@ -487,34 +538,92 @@ class PyteTerminalView(Gtk.DrawingArea):
             )
         return self._fg if foreground else self._bg
 
+    def _get_cached_bg_surface(self, width: int, height: int):
+        """Pre-render the blurred wallpaper + dark tint onto a single opaque
+        Cairo surface (FORMAT_RGB24) once per size/theme change so every frame
+        is a single opaque blit with zero CSS alpha compositing."""
+        wp = self._wallpaper_path
+        if not wp or _cairo is None or width <= 0 or height <= 0:
+            return None
+        key = (wp, width, height, self._bg, round(self._bg_alpha, 3))
+        if self._bg_surface is not None and self._bg_surface_key == key:
+            return self._bg_surface
+        src_surf = _load_wallpaper_surface(wp)
+        if src_surf is None:
+            self._bg_surface = None
+            self._bg_surface_key = key
+            return None
+        try:
+            pb_w = src_surf.get_width()
+            pb_h = src_surf.get_height()
+            if pb_w <= 0 or pb_h <= 0:
+                return None
+            surface = _cairo.ImageSurface(_cairo.FORMAT_RGB24, width, height)
+            tmp = _cairo.Context(surface)
+            tmp.set_source_rgb(*self._bg)
+            tmp.paint()
+            # CSS background-size: cover centered
+            scale = max(width / pb_w, height / pb_h)
+            draw_w = pb_w * scale
+            draw_h = pb_h * scale
+            ox = (width - draw_w) * 0.5
+            oy = (height - draw_h) * 0.5
+            tmp.save()
+            tmp.translate(ox, oy)
+            tmp.scale(scale, scale)
+            tmp.set_source_surface(src_surf, 0, 0)
+            tmp.paint()
+            tmp.restore()
+            # Overlay terminal background tint once (opaque result)
+            if self._bg_alpha > 0.001:
+                tmp.set_source_rgba(*self._bg, self._bg_alpha)
+                tmp.paint()
+            surface.flush()
+            self._bg_surface = surface
+            self._bg_surface_key = key
+            return surface
+        except Exception:
+            self._bg_surface = None
+            self._bg_surface_key = key
+            return None
+
+    def _font_for(self, bold: bool, italic: bool) -> Pango.FontDescription:
+        key = (bold, italic)
+        cached = self._font_cache.get(key)
+        if cached is not None:
+            return cached
+        desc = self._effective_font()
+        if bold:
+            desc.set_weight(Pango.Weight.BOLD)
+        if italic:
+            desc.set_style(Pango.Style.ITALIC)
+        self._font_cache[key] = desc
+        return desc
+
     def _draw(self, _area, cr, width: int, height: int) -> None:
         self._update_metrics()
-        alpha = getattr(self, "_bg_alpha", 1.0)
-        if alpha < 0.999:
-            cr.set_source_rgba(*self._bg, alpha)
+        bg_surface = self._get_cached_bg_surface(width, height)
+        if bg_surface is not None:
+            cr.set_source_surface(bg_surface, 0, 0)
+            cr.paint()
         else:
-            cr.set_source_rgb(*self._bg)
-        cr.paint()
+            alpha = getattr(self, "_bg_alpha", 1.0)
+            if alpha < 0.999 and not self._wallpaper_path:
+                cr.set_source_rgba(*self._bg, alpha)
+            else:
+                cr.set_source_rgb(*self._bg)
+            cr.paint()
         cr.translate(_PAD_X, _PAD_Y)
 
         model = self.model
         top = model.viewport_top(self.scroll_offset)
         columns = model.columns
         cell_h = self._cell_h
-        base_font = self._effective_font()
-        fonts = {}
-        layout = self.create_pango_layout("")
-
-        def font_for(bold: bool, italic: bool) -> Pango.FontDescription:
-            key = (bold, italic)
-            if key not in fonts:
-                desc = base_font.copy()
-                if bold:
-                    desc.set_weight(Pango.Weight.BOLD)
-                if italic:
-                    desc.set_style(Pango.Style.ITALIC)
-                fonts[key] = desc
-            return fonts[key]
+        font_for = self._font_for
+        layout = self._pango_layout
+        if layout is None:
+            layout = self.create_pango_layout("")
+            self._pango_layout = layout
 
         search_hit = self._search_hit if self._search_highlight else None
         draw_run = self._draw_run
@@ -1013,6 +1122,7 @@ class PyteTerminalBackend:
     def apply_theme(self, theme_name: Optional[str] = None) -> None:
         fg, bg, cursor, palette, font = resolve_theme(self.owner, theme_name)
         self.view.set_colors(fg, bg, palette, cursor)
+        wp_path: Optional[str] = None
         alpha = 1.0
         try:
             from .noir_crimson_theme import (
@@ -1028,17 +1138,20 @@ class PyteTerminalBackend:
                 if theme_name is not None
                 else (cfg.get_setting("terminal.theme", "default") if cfg else "default")
             )
+            candidate = noir_crimson_wallpaper_path()
             if (
-                noir_crimson_wallpaper_path()
+                candidate
                 and (
                     is_noir_crimson_theme(app_theme)
                     or str(eff_term or "").lower() == NOIR_CRIMSON_TERMINAL_THEME
                 )
             ):
+                wp_path = candidate
                 alpha = 0.24
         except Exception:
+            wp_path = None
             alpha = 1.0
-        self.view.set_background_alpha(alpha)
+        self.view.set_wallpaper(wp_path, tint_alpha=alpha)
         highlighter = getattr(self.owner, "_highlighter", None)
         if highlighter is not None:
             highlighter.set_theme(bg, palette)
