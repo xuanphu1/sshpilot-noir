@@ -228,6 +228,35 @@ class DaemonConnectionSecretProvider:
     def has_connection_password(self, connection_id: ConnectionId) -> bool:
         return self.lookup_connection_password(connection_id) is not None
 
+    def lookup_host_password(self, hostname: str, username: str) -> Optional[str]:
+        """Look up a stored login password directly by ``(hostname, username)``.
+
+        Used as a fallback for ProxyJump hops that do not correspond to a
+        managed connection record in SSH config.
+        """
+        host = _string(hostname).strip()
+        user = _string(username).strip()
+        if not host or not user:
+            return None
+        from ..secret_storage import password_spec
+
+        manager = self._secret_manager_factory()
+        value = manager.lookup(password_spec(host, user))
+        return value if value else None
+
+    def store_host_password(
+        self, hostname: str, username: str, password: str
+    ) -> bool:
+        """Store a login password directly by ``(hostname, username)``."""
+        host = _string(hostname).strip()
+        user = _string(username).strip()
+        if not host or not user or not password:
+            return False
+        from ..secret_storage import password_spec
+
+        manager = self._secret_manager_factory()
+        return bool(manager.store(password_spec(host, user), password))
+
     def store_connection_password(
         self,
         connection_id: ConnectionId,

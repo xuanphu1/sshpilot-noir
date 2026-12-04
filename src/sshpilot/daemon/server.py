@@ -733,6 +733,21 @@ class DaemonServer:
                         "store_daemon_passphrase",
                         None,
                     ),
+                    connection_target_resolver=getattr(
+                        self._connection_service,
+                        "resolve_daemon_password_target",
+                        None,
+                    ),
+                    host_password_lookup=getattr(
+                        self._connection_service,
+                        "lookup_daemon_host_password",
+                        None,
+                    ),
+                    host_password_store=getattr(
+                        self._connection_service,
+                        "store_daemon_host_password",
+                        None,
+                    ),
                 )
             )
             sftp_builder = getattr(

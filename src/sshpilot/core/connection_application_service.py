@@ -628,6 +628,158 @@ class ConnectionApplicationService:
             self._secret_provider, "lookup_connection_password", connection_id
         )
 
+    def lookup_daemon_host_password(
+        self, hostname: str, username: str
+    ) -> Optional[str]:
+        return self._provider_call(
+            self._secret_provider, "lookup_host_password", hostname, username
+        )
+
+    def store_daemon_host_password(
+        self, hostname: str, username: str, password: str
+    ) -> bool:
+        return bool(
+            self._provider_call(
+                self._secret_provider,
+                "store_host_password",
+                hostname,
+                username,
+                password,
+            )
+        )
+
+    def resolve_daemon_password_target(
+        self,
+        origin_connection_id: ConnectionId,
+        username: str,
+        hostname: str,
+    ) -> Optional[ConnectionId]:
+        """Resolve a ProxyJump password prompt's ``(username, hostname)`` to its
+        managed ``ConnectionId``, walking *origin_connection_id*'s ProxyJump
+        chain first so multi-hop prompts look up and display the actual jump
+        host rather than the final destination.
+        """
+        target_host = (hostname or "").strip().lower()
+        target_user = (username or "").strip()
+        if not target_host:
+            return None
+        try:
+            records = tuple(self._repository.list_records())
+        except Exception:
+            return None
+        if not records:
+            return None
+
+        by_alias: Dict[str, ConnectionRecord] = {}
+        for rec in records:
+            for key in (
+                rec.id,
+                rec.nickname,
+                rec.host,
+                *(rec.aliases or ()),
+            ):
+                k = str(key or "").strip().lower()
+                if k and k not in by_alias:
+                    by_alias[k] = rec
+
+        def _extract_jump_hosts(rec: ConnectionRecord) -> Tuple[str, ...]:
+            raw = (rec.data or {}).get("proxy_jump")
+            if not raw:
+                return ()
+            if isinstance(raw, str):
+                tokens = [t.strip() for t in re.split(r"[\s,]+", raw) if t.strip()]
+            elif isinstance(raw, (list, tuple)):
+                tokens = []
+                for entry in raw:
+                    for piece in re.split(r"[\s,]+", str(entry or "")):
+                        piece = piece.strip()
+                        if piece:
+                            tokens.append(piece)
+            else:
+                return ()
+            out: list[str] = []
+            for tok in tokens:
+                if tok.lower() == "none":
+                    continue
+                if "@" in tok:
+                    tok = tok.rsplit("@", 1)[1]
+                if tok.startswith("[") and "]" in tok:
+                    tok = tok[1 : tok.index("]")]
+                elif ":" in tok and tok.count(":") == 1:
+                    tok = tok.split(":", 1)[0]
+                if tok:
+                    out.append(tok.lower())
+            return tuple(out)
+
+        def _score_record(rec: ConnectionRecord) -> int:
+            hosts = {
+                str(h or "").strip().lower()
+                for h in (
+                    rec.hostname,
+                    rec.host,
+                    rec.nickname,
+                    rec.id,
+                    *(rec.aliases or ()),
+                )
+            } - {""}
+            if target_host not in hosts:
+                return 0
+            rec_user = str(rec.username or "").strip()
+            if target_user:
+                if rec_user == target_user:
+                    return 3
+                if rec_user.lower() == target_user.lower():
+                    return 2
+                if not rec_user:
+                    return 1
+                return 0
+            return 1
+
+        # 1. Walk ProxyJump chain from origin_connection_id (breadth-first).
+        jump_chain: list[ConnectionRecord] = []
+        origin_key = str(origin_connection_id or "").strip().lower()
+        origin_rec = by_alias.get(origin_key)
+        if origin_rec is None:
+            try:
+                origin_rec = self._repository.get_record(str(origin_connection_id))
+            except Exception:
+                origin_rec = None
+        if origin_rec is not None:
+            visited = {origin_rec.id}
+            queue_recs = [origin_rec]
+            while queue_recs:
+                current = queue_recs.pop(0)
+                for hop_key in _extract_jump_hosts(current):
+                    hop_rec = by_alias.get(hop_key)
+                    if hop_rec is not None and hop_rec.id not in visited:
+                        visited.add(hop_rec.id)
+                        jump_chain.append(hop_rec)
+                        queue_recs.append(hop_rec)
+
+        best_jump: Optional[ConnectionRecord] = None
+        best_jump_score = 0
+        for rec in jump_chain:
+            score = _score_record(rec)
+            if score > best_jump_score:
+                best_jump = rec
+                best_jump_score = score
+        if best_jump is not None:
+            return ConnectionId(best_jump.id)
+
+        # 2. Fallback: search remaining known connections (excluding origin).
+        best_other: Optional[ConnectionRecord] = None
+        best_other_score = 0
+        for rec in records:
+            if origin_rec is not None and rec.id == origin_rec.id:
+                continue
+            score = _score_record(rec)
+            if score > best_other_score:
+                best_other = rec
+                best_other_score = score
+        if best_other is not None:
+            return ConnectionId(best_other.id)
+        return None
+
     def has_connection_password(self, connection_id: ConnectionId) -> bool:
         return bool(self._provider_call(
             self._secret_provider, "has_connection_password", connection_id

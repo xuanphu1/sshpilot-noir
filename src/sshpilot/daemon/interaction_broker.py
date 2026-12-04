@@ -143,10 +143,62 @@ class _PendingRemember:
     loss_reported: bool = False
     # RememberPolicy.REMEMBER_FOR_SESSION: kept in daemon memory, not stored.
     session_only: bool = False
+    # Optional per-prompt target override (used when a ProxyJump hop prompts
+    # for a different host/connection than the session's final destination).
+    target_connection_id: Optional[ConnectionId] = None
+    target_hostname: str = ""
+    target_username: str = ""
 
     def clear(self) -> None:
         self.secret[:] = b"\0" * len(self.secret)
         self.secret.clear()
+
+
+_PASSWORD_PROMPT_TARGET_PATTERNS = (
+    # Standard OpenSSH: "user@host's password:" / "user@[::1]'s password:"
+    re.compile(r"([^\s()\"']+@[^\s()'\"’]+?)['’]s\s+password\b", re.IGNORECASE),
+    # Keyboard-interactive / PAM: "(user@host) Password:"
+    re.compile(r"\(\s*([^\s()\"']+@[^\s()\"']+)\s*\)\s*password\b", re.IGNORECASE),
+    # "Password for user@host:" / "Password for 'user@host':"
+    re.compile(
+        r"\bpassword\s+for\s+['\"]?([^\s'\"()]+@(?:\[[^\]]+\]|[^\s'\":()]+)(?::\d+)?)['\"]?",
+        re.IGNORECASE,
+    ),
+    # Fallback: "user@host Password:"
+    re.compile(r"^\s*([^\s()\"']+@[^\s()\"':]+)\s+password\b", re.IGNORECASE),
+)
+
+
+def parse_password_prompt_target(raw_prompt: str) -> tuple[str, str]:
+    """Extract ``(username, hostname)`` from an OpenSSH login password prompt.
+
+    Returns ``("", "")`` when the prompt does not identify a ``user@host``
+    target (for example a bare ``"Password:"`` prompt).
+    """
+    text = (raw_prompt or "").strip()
+    if not text:
+        return "", ""
+    for pattern in _PASSWORD_PROMPT_TARGET_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+        spec = match.group(1).strip().rstrip(":")
+        if "@" not in spec:
+            continue
+        username, raw_host = spec.rsplit("@", 1)
+        username = username.strip()
+        host = raw_host.strip()
+        if not username or not host:
+            continue
+        if host.startswith("[") and "]" in host:
+            host = host[1 : host.index("]")].strip()
+        elif host.count(":") == 1:
+            host_part, port_part = host.rsplit(":", 1)
+            if port_part.isdigit():
+                host = host_part.strip()
+        if host:
+            return username, host
+    return "", ""
 
 
 @dataclass
@@ -266,6 +318,11 @@ class InteractionBroker:
         password_store: Optional[Callable[[ConnectionId, str], bool]] = None,
         passphrase_lookup: Optional[Callable[[str], Optional[str]]] = None,
         passphrase_store: Optional[Callable[[str, str], bool]] = None,
+        connection_target_resolver: Optional[
+            Callable[[ConnectionId, str, str], Optional[ConnectionId]]
+        ] = None,
+        host_password_lookup: Optional[Callable[[str, str], Optional[str]]] = None,
+        host_password_store: Optional[Callable[[str, str, str], bool]] = None,
         askpass_workers: int = DEFAULT_ASKPASS_WORKERS,
         askpass_queue_limit: int = DEFAULT_ASKPASS_QUEUE_LIMIT,
     ) -> None:
@@ -284,6 +341,9 @@ class InteractionBroker:
         self._password_store = password_store
         self._passphrase_lookup = passphrase_lookup
         self._passphrase_store = passphrase_store
+        self._connection_target_resolver = connection_target_resolver
+        self._host_password_lookup = host_password_lookup
+        self._host_password_store = host_password_store
         self._condition = threading.Condition(threading.RLock())
         self._records: Dict[InteractionId, _InteractionRecord] = {}
         self._completed: Deque[InteractionId] = deque()
@@ -1887,6 +1947,11 @@ class InteractionBroker:
         key_path = self._passphrase_key(raw_prompt) if prompt_type == "passphrase" else ""
         if len(key_path) == OPENSSH_PROMPT_KEY_PATH_WIDTH:
             key_path = self._full_key_path(token, key_path)
+        prompt_user, prompt_host = (
+            parse_password_prompt_target(raw_prompt)
+            if prompt_type == "password"
+            else ("", "")
+        )
         with self._condition:
             context = self._askpass_contexts.get(token)
             if context is None or context.closed or self._closed:
@@ -1905,7 +1970,62 @@ class InteractionBroker:
                 context.confirmation_secret.clear()
                 context.confirmation_secret = None
                 return secret
-            attempt_key = f"{prompt_type}:{key_path}"
+            session_id = context.session_id
+            context_connection_id = context.connection_id
+            context_hostname = context.hostname
+            context_username = context.username
+            context_port = context.port
+            is_jump_target = (
+                prompt_type == "password"
+                and bool(prompt_host)
+                and not self._matches_context_password_target(
+                    context, prompt_user, prompt_host
+                )
+            )
+            confirmation_required = context.confirm_passphrase
+            interaction_mode = context.interaction_mode
+            allow_stored_secrets = context.allow_stored_secrets
+
+        effective_connection_id: Optional[ConnectionId] = context_connection_id
+        if is_jump_target:
+            effective_username = prompt_user
+            effective_hostname = prompt_host
+            effective_port = 22
+            effective_connection_id = None
+            if self._connection_target_resolver is not None:
+                try:
+                    effective_connection_id = self._connection_target_resolver(
+                        context_connection_id, prompt_user, prompt_host
+                    )
+                except Exception:
+                    logger.debug(
+                        "askpass jump-target resolution failed for %s@%s",
+                        prompt_user,
+                        prompt_host,
+                        exc_info=True,
+                    )
+                    effective_connection_id = None
+        else:
+            effective_username = prompt_user or context_username
+            effective_hostname = context_hostname or prompt_host
+            effective_port = context_port
+
+        remember_key = (
+            f"{effective_username}@{effective_hostname.lower()}"
+            if (prompt_type == "password" and effective_hostname)
+            else key_path
+        )
+        attempt_key = f"{prompt_type}:{remember_key}"
+        interaction_type = (
+            InteractionType.PASSWORD
+            if prompt_type == "password"
+            else InteractionType.PRIVATE_KEY_PASSPHRASE
+        )
+
+        with self._condition:
+            context = self._askpass_contexts.get(token)
+            if context is None or context.closed or self._closed:
+                return None
             attempt = context.attempts.get(attempt_key, 0) + 1
             context.attempts[attempt_key] = attempt
             # Only skip stored autofill after we already *returned* a stored
@@ -1916,19 +2036,6 @@ class InteractionBroker:
                 context.allow_stored_secrets
                 and attempt_key not in context.stored_attempted
             )
-            interaction_type = (
-                InteractionType.PASSWORD
-                if prompt_type == "password"
-                else InteractionType.PRIVATE_KEY_PASSPHRASE
-            )
-            session_id = context.session_id
-            connection_id = context.connection_id
-            hostname = context.hostname
-            username = context.username
-            port = context.port
-            confirmation_required = context.confirm_passphrase
-            interaction_mode = context.interaction_mode
-            allow_stored_secrets = context.allow_stored_secrets
             if attempt > 1:
                 # A repeated prompt proves the previous answer failed, whether
                 # or not the next one asks to be remembered.
@@ -1936,14 +2043,20 @@ class InteractionBroker:
                 for pending in context.pending_remember:
                     if (
                         pending.interaction_type is interaction_type
-                        and pending.key == key_path
+                        and pending.key == remember_key
                     ):
                         pending.clear()
                     else:
                         retained.append(pending)
                 context.pending_remember[:] = retained
         stored: Optional[str] = None
-        session_key = self._session_secret_key(interaction_type, connection_id, key_path)
+        session_key = self._session_secret_key(
+            interaction_type,
+            effective_connection_id,
+            key_path,
+            target_hostname=effective_hostname,
+            target_username=effective_username,
+        )
         if not try_stored and attempt > 1:
             # The secret offered for this prompt was refused: if it came from
             # session memory it is wrong now (changed password, other key).
@@ -1951,8 +2064,20 @@ class InteractionBroker:
         if try_stored:
             try:
                 if interaction_type is InteractionType.PASSWORD:
-                    if self._password_lookup is not None:
-                        stored = self._password_lookup(connection_id)
+                    if (
+                        effective_connection_id is not None
+                        and self._password_lookup is not None
+                    ):
+                        stored = self._password_lookup(effective_connection_id)
+                    elif (
+                        is_jump_target
+                        and self._host_password_lookup is not None
+                        and effective_hostname
+                        and effective_username
+                    ):
+                        stored = self._host_password_lookup(
+                            effective_hostname, effective_username
+                        )
                 elif self._passphrase_lookup is not None and key_path:
                     stored = self._passphrase_lookup(key_path)
                 elif interaction_type is InteractionType.PRIVATE_KEY_PASSPHRASE:
@@ -1967,7 +2092,7 @@ class InteractionBroker:
                 logger.exception(
                     "askpass stored-secret lookup failed type=%s key=%r",
                     interaction_type,
-                    key_path,
+                    remember_key,
                 )
                 stored = None
             if not stored:
@@ -1988,9 +2113,12 @@ class InteractionBroker:
                     f"attempt={attempt}"
                 )
             elif interaction_type is InteractionType.PASSWORD:
+                hop_note = (
+                    f" (jump for {context_connection_id})" if is_jump_target else ""
+                )
                 append_askpass_log(
-                    f"ASKPASS: password prompt for {username}@{hostname} "
-                    f"stored={bool(stored)} attempt={attempt}"
+                    f"ASKPASS: password prompt for {effective_username}@{effective_hostname}"
+                    f"{hop_note} stored={bool(stored)} attempt={attempt}"
                 )
         elif interaction_type is InteractionType.PRIVATE_KEY_PASSPHRASE:
             logger.info(
@@ -2005,8 +2133,10 @@ class InteractionBroker:
                 f"key={key_path or '<none>'} attempt={attempt}"
             )
         elif interaction_type is InteractionType.PASSWORD:
+            hop_note = f" (jump for {context_connection_id})" if is_jump_target else ""
             append_askpass_log(
-                f"ASKPASS: password retry for {username}@{hostname} attempt={attempt}"
+                f"ASKPASS: password retry for {effective_username}@{effective_hostname}"
+                f"{hop_note} attempt={attempt}"
             )
         if stored:
             encoded = stored.encode("utf-8")
@@ -2017,7 +2147,8 @@ class InteractionBroker:
                         context.stored_attempted.add(attempt_key)
                 if interaction_type is InteractionType.PASSWORD:
                     append_askpass_log(
-                        f"ASKPASS: Returning stored password for {username}@{hostname}"
+                        f"ASKPASS: Returning stored password for "
+                        f"{effective_username}@{effective_hostname}"
                     )
                 else:
                     append_askpass_log(
@@ -2030,16 +2161,26 @@ class InteractionBroker:
             )
             return None
         if interaction_type is InteractionType.PASSWORD:
+            can_remember_password = (
+                self._password_store is not None
+                if effective_connection_id is not None
+                else (
+                    self._host_password_store is not None
+                    and bool(effective_hostname)
+                    and bool(effective_username)
+                )
+            )
             public_prompt: InteractionPrompt = PasswordPrompt(
-                username=username or "unknown",
-                hostname=hostname,
-                port=port,
+                username=effective_username or "unknown",
+                hostname=effective_hostname,
+                port=effective_port,
                 attempt=attempt,
-                can_remember=self._password_store is not None,
+                can_remember=can_remember_password,
                 stored_secret_available=bool(stored),
             )
             append_askpass_log(
-                f"ASKPASS: no stored password for {username}@{hostname}; asking user"
+                f"ASKPASS: no stored password for "
+                f"{effective_username}@{effective_hostname}; asking user"
             )
         else:
             public_prompt = PassphrasePrompt(
@@ -2061,7 +2202,7 @@ class InteractionBroker:
             )
         interaction = self.create(
             session_id=session_id,
-            connection_id=connection_id,
+            connection_id=context_connection_id,
             interaction_type=interaction_type,
             prompt=public_prompt,
             attempt=attempt,
@@ -2119,20 +2260,35 @@ class InteractionBroker:
                             "reported authentication before the credential was "
                             "entered, so its only commit point has passed",
                             interaction_type.value,
-                            current.connection_id,
+                            effective_connection_id or current.connection_id,
                             current.session_id,
-                            current.username or "unknown",
-                            current.hostname,
+                            effective_username or "unknown",
+                            effective_hostname,
                         )
                     current.pending_remember.append(
                         _PendingRemember(
                             interaction_type=interaction_type,
-                            key=key_path,
+                            key=remember_key,
                             secret=bytearray(secret),
                             loss_reported=current.commit_point_passed,
                             session_only=(
                                 result.remember_policy
                                 is RememberPolicy.REMEMBER_FOR_SESSION
+                            ),
+                            target_connection_id=(
+                                effective_connection_id
+                                if interaction_type is InteractionType.PASSWORD
+                                else None
+                            ),
+                            target_hostname=(
+                                effective_hostname
+                                if interaction_type is InteractionType.PASSWORD
+                                else ""
+                            ),
+                            target_username=(
+                                effective_username
+                                if interaction_type is InteractionType.PASSWORD
+                                else ""
                             ),
                         )
                     )
@@ -2140,17 +2296,61 @@ class InteractionBroker:
         return secret
 
     @staticmethod
+    def _matches_context_password_target(
+        context: _AskpassContext,
+        prompt_username: str,
+        prompt_hostname: str,
+    ) -> bool:
+        if not prompt_hostname:
+            return True
+        ctx_hosts = {
+            h.strip().lower()
+            for h in (
+                context.hostname,
+                str(context.connection_id or ""),
+                context.control_target.rsplit("@", 1)[-1]
+                if context.control_target
+                else "",
+            )
+            if h and h.strip()
+        }
+        if prompt_hostname.strip().lower() not in ctx_hosts:
+            return False
+        ctx_user = (context.username or "").strip()
+        if ctx_user and prompt_username and ctx_user != prompt_username:
+            return False
+        return True
+
+    @staticmethod
     def _session_secret_key(
-        interaction_type: InteractionType, connection_id, key_path: str
+        interaction_type: InteractionType,
+        connection_id,
+        key_path: str,
+        *,
+        target_hostname: str = "",
+        target_username: str = "",
     ) -> Optional[Tuple[str, str]]:
         if interaction_type is InteractionType.PASSWORD:
-            return ("password", str(connection_id))
+            if connection_id is not None:
+                return ("password", str(connection_id))
+            if target_hostname and target_username:
+                return (
+                    "password",
+                    f"target:{target_username}@{target_hostname.lower()}",
+                )
+            return None
         if interaction_type is InteractionType.PRIVATE_KEY_PASSPHRASE and key_path:
             return ("passphrase", key_path)
         return None
 
     def _remember_for_session(self, item: "_PendingRemember", connection_id) -> None:
-        key = self._session_secret_key(item.interaction_type, connection_id, item.key)
+        key = self._session_secret_key(
+            item.interaction_type,
+            connection_id,
+            item.key,
+            target_hostname=item.target_hostname,
+            target_username=item.target_username,
+        )
         try:
             if key is None:
                 return
@@ -2164,7 +2364,7 @@ class InteractionBroker:
             logger.info(
                 "Remembering a %s for this daemon session connection=%s",
                 item.interaction_type.value,
-                connection_id,
+                connection_id or f"{item.target_username}@{item.target_hostname}",
             )
         finally:
             item.clear()
@@ -2201,16 +2401,38 @@ class InteractionBroker:
             hostname = context.hostname
             username = context.username
         for item in pending:
+            item_conn_id = (
+                item.target_connection_id
+                if item.interaction_type is InteractionType.PASSWORD
+                else connection_id
+            )
+            item_host = item.target_hostname or hostname
+            item_user = item.target_username or username
             if item.session_only:
-                self._remember_for_session(item, connection_id)
+                self._remember_for_session(item, item_conn_id)
                 continue
             try:
                 value = item.secret.decode("utf-8")
                 stored = False
                 if item.interaction_type is InteractionType.PASSWORD:
-                    if self._password_store is None:
+                    if item_conn_id is not None:
+                        if self._password_store is None:
+                            raise RuntimeError("no password store is configured")
+                        stored = bool(self._password_store(item_conn_id, value))
+                    elif (
+                        self._host_password_store is not None
+                        and item.target_hostname
+                        and item.target_username
+                    ):
+                        stored = bool(
+                            self._host_password_store(
+                                item.target_hostname,
+                                item.target_username,
+                                value,
+                            )
+                        )
+                    else:
                         raise RuntimeError("no password store is configured")
-                    stored = bool(self._password_store(connection_id, value))
                 elif self._passphrase_store is None:
                     raise RuntimeError("no passphrase store is configured")
                 elif not item.key:
@@ -2224,9 +2446,9 @@ class InteractionBroker:
                     "Remembered SSH credential could not be stored type=%s "
                     "connection=%s target=%s@%s key=%s",
                     item.interaction_type.value,
-                    connection_id,
-                    username or "unknown",
-                    hostname,
+                    item_conn_id or connection_id,
+                    item_user or "unknown",
+                    item_host,
                     item.key or "<none>",
                     exc_info=True,
                 )
