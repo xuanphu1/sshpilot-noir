@@ -103,7 +103,10 @@ def build_x11vnc_launch_command(
         '  echo "SSHPILOT_VNC_FWD_DISABLED=1"\n'
         'fi\n'
         '\n'
-        '# 1. Reuse Quick VNC managed x11vnc if still alive\n'
+        '# 1. Reuse Quick VNC managed x11vnc (-forever -shared) if still alive\n'
+        '# Note: intentionally do NOT attach to foreign/manual x11vnc instances\n'
+        '# started by other users (which may lack -shared or -forever); instead\n'
+        '# start our own isolated instance which auto-probes the next free port.\n'
         'if [ -f "$PIDFILE" ]; then\n'
         '  OLD_PID="$(cat "$PIDFILE" 2>/dev/null | tr -dc "0-9")"\n'
         '  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then\n'
@@ -117,20 +120,7 @@ def build_x11vnc_launch_command(
         '  fi\n'
         'fi\n'
         '\n'
-        '# 2. Detect an already-listening x11vnc started manually by the user\n'
-        'EXISTING_PORT=""\n'
-        'if command -v ss >/dev/null 2>&1; then\n'
-        '  EXISTING_PORT="$(ss -tlnp 2>/dev/null | awk \'/x11vnc/ {print $4}\' | sed -n \'s/.*:\\(59[0-9][0-9]\\)$/\\1/p\' | head -n 1)"\n'
-        'elif command -v netstat >/dev/null 2>&1; then\n'
-        '  EXISTING_PORT="$(netstat -tlnp 2>/dev/null | awk \'/x11vnc/ {print $4}\' | sed -n \'s/.*:\\(59[0-9][0-9]\\)$/\\1/p\' | head -n 1)"\n'
-        'fi\n'
-        'if [ -n "$EXISTING_PORT" ]; then\n'
-        '  echo "SSHPILOT_VNC_STATUS=EXISTING"\n'
-        '  echo "SSHPILOT_VNC_PORT=$EXISTING_PORT"\n'
-        '  exit 0\n'
-        'fi\n'
-        '\n'
-        '# 3. Locate x11vnc binary (prefer ~/vnc32/x11vnc for vrsVQ1, then PATH)\n'
+        '# 2. Locate x11vnc binary (prefer ~/vnc32/x11vnc for vrsVQ1, then PATH)\n'
         'VNC_DIR=""\n'
         'VNC_BIN=""\n'
         'VNC_LABEL=""\n'
@@ -173,9 +163,17 @@ def build_x11vnc_launch_command(
         '    set -- -display "$DISP_ARG" -forever -shared -nopw\n'
         '  fi\n'
         '  if [ -n "$VNC_DIR" ]; then\n'
-        '    (cd "$VNC_DIR" && LD_LIBRARY_PATH=".:${LD_LIBRARY_PATH:-}" exec nohup "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1) &\n'
+        '    if command -v setsid >/dev/null 2>&1; then\n'
+        '      (cd "$VNC_DIR" && LD_LIBRARY_PATH=".:${LD_LIBRARY_PATH:-}" exec setsid "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1) &\n'
+        '    else\n'
+        '      (cd "$VNC_DIR" && LD_LIBRARY_PATH=".:${LD_LIBRARY_PATH:-}" exec nohup "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1) &\n'
+        '    fi\n'
         '  else\n'
-        '    nohup "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1 &\n'
+        '    if command -v setsid >/dev/null 2>&1; then\n'
+        '      setsid "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1 &\n'
+        '    else\n'
+        '      nohup "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1 &\n'
+        '    fi\n'
         '  fi\n'
         '  echo $! > "$PIDFILE"\n'
         '}\n'
@@ -467,9 +465,10 @@ def detect_local_vnc_viewer(
         return None
 
     # Linux / POSIX
+    tiger_endpoint = f"{host}::{int(port)}"
     linux_viewers = (
-        ("vncviewer", (endpoint,)),
-        ("xtigervncviewer", (endpoint,)),
+        ("vncviewer", (tiger_endpoint,)),
+        ("xtigervncviewer", (tiger_endpoint,)),
         ("gvncviewer", (endpoint,)),
         ("remmina", ("-c", uri)),
         ("krdc", (uri,)),

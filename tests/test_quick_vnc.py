@@ -277,7 +277,7 @@ def test_resolve_jump_fallback_and_viewer_detection() -> None:
     )
     assert detected == (
         "vncviewer",
-        ("/usr/bin/flatpak-spawn", "--host", "/usr/bin/vncviewer", "127.0.0.1:5900"),
+        ("/usr/bin/flatpak-spawn", "--host", "/usr/bin/vncviewer", "127.0.0.1::5900"),
     )
 
     # Pick available local port skips reserved ports
