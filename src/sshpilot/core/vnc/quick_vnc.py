@@ -66,17 +66,23 @@ class QuickVncRemoteResult:
 def build_x11vnc_launch_command(
     *,
     custom_command: str = "",
-    display: str = ":0",
+    display: str = "auto",
 ) -> str:
     """Return a POSIX ``sh`` snippet that starts (or reuses) remote ``x11vnc``.
 
     The snippet never leaves stdout/stderr attached to the background daemon so
     non-interactive ``ssh`` command channels exit promptly once ``PORT=...`` is
     confirmed.
+
+    When *display* is ``"auto"`` (default):
+    - Portable ``vnc32/x11vnc`` bundles (e.g. vrsVQ1) try ``:0`` then ``:1``.
+    - System ``x11vnc`` (e.g. Ubuntu GDM desktop on hl/cd hosts) tries ``:1``
+      then ``:0``, checking ``/run/user/$UID/gdm/Xauthority``,
+      ``$HOME/.Xauthority``, and ``-auth guess`` automatically.
     """
-    safe_display = (display or ":0").strip() or ":0"
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", safe_display):
-        safe_display = ":0"
+    safe_display = (display or "auto").strip() or "auto"
+    if safe_display != "auto" and not re.fullmatch(r"[A-Za-z0-9_.:-]+", safe_display):
+        safe_display = "auto"
 
     custom = (custom_command or "").strip()
     custom_line = (
@@ -85,7 +91,7 @@ def build_x11vnc_launch_command(
 
     script = (
         f"{custom_line}"
-        f"VNC_DISP={shlex.quote(safe_display)}\n"
+        f"VNC_DISP_REQ={shlex.quote(safe_display)}\n"
         'UID_TAG="$(id -u 2>/dev/null || echo 0)"\n'
         'PIDFILE="/tmp/sshpilot-x11vnc-${UID_TAG}.pid"\n'
         'LOGFILE="/tmp/sshpilot-x11vnc-${UID_TAG}.log"\n'
@@ -153,19 +159,18 @@ def build_x11vnc_launch_command(
         'fi\n'
         '\n'
         'start_x11vnc() {\n'
-        '  AUTH_MODE="$1"\n'
+        '  DISP_ARG="$1"\n'
+        '  AUTH_ARG="$2"\n'
         '  : > "$LOGFILE"\n'
         '  if [ -n "$CUSTOM_CMD" ]; then\n'
         '    nohup sh -c "$CUSTOM_CMD" </dev/null >"$LOGFILE" 2>&1 &\n'
         '    echo $! > "$PIDFILE"\n'
         '    return 0\n'
         '  fi\n'
-        '  if [ "$AUTH_MODE" = "guess" ]; then\n'
-        '    set -- -display "$VNC_DISP" -auth guess -forever -shared -nopw\n'
-        '  elif [ -f "$HOME/.Xauthority" ]; then\n'
-        '    set -- -display "$VNC_DISP" -auth "$HOME/.Xauthority" -forever -shared -nopw\n'
+        '  if [ -n "$AUTH_ARG" ]; then\n'
+        '    set -- -display "$DISP_ARG" -auth "$AUTH_ARG" -forever -shared -nopw\n'
         '  else\n'
-        '    set -- -display "$VNC_DISP" -forever -shared -nopw\n'
+        '    set -- -display "$DISP_ARG" -forever -shared -nopw\n'
         '  fi\n'
         '  if [ -n "$VNC_DIR" ]; then\n'
         '    (cd "$VNC_DIR" && LD_LIBRARY_PATH=".:${LD_LIBRARY_PATH:-}" exec nohup "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1) &\n'
@@ -178,7 +183,7 @@ def build_x11vnc_launch_command(
         'wait_for_port() {\n'
         '  VPID="$(cat "$PIDFILE" 2>/dev/null | tr -dc "0-9")"\n'
         '  i=0\n'
-        '  while [ "$i" -lt 30 ]; do\n'
+        '  while [ "$i" -lt 25 ]; do\n'
         '    FOUND_PORT="$(extract_port "$LOGFILE")"\n'
         '    if [ -n "$FOUND_PORT" ]; then\n'
         '      echo "$FOUND_PORT"\n'
@@ -198,11 +203,33 @@ def build_x11vnc_launch_command(
         '  return 1\n'
         '}\n'
         '\n'
-        'start_x11vnc "default"\n'
-        'FOUND_PORT="$(wait_for_port)"\n'
-        'if [ -z "$FOUND_PORT" ] && [ -z "$CUSTOM_CMD" ]; then\n'
-        '  start_x11vnc "guess"\n'
+        'FOUND_PORT=""\n'
+        'USED_DISP=""\n'
+        'if [ -n "$CUSTOM_CMD" ]; then\n'
+        '  start_x11vnc "" ""\n'
         '  FOUND_PORT="$(wait_for_port)"\n'
+        'else\n'
+        '  if [ "$VNC_DISP_REQ" != "auto" ]; then\n'
+        '    DISP_CANDIDATES="$VNC_DISP_REQ"\n'
+        '  elif [ -n "$VNC_DIR" ]; then\n'
+        '    DISP_CANDIDATES=":0 :1"\n'
+        '  else\n'
+        '    DISP_CANDIDATES=":1 :0"\n'
+        '  fi\n'
+        '  GDM_AUTH="/run/user/${UID_TAG}/gdm/Xauthority"\n'
+        '  HOME_AUTH="$HOME/.Xauthority"\n'
+        '  for D in $DISP_CANDIDATES; do\n'
+        '    for A in "$GDM_AUTH" "$HOME_AUTH" "guess" ""; do\n'
+        '      if [ "$A" = "$GDM_AUTH" ] && [ ! -r "$GDM_AUTH" ]; then continue; fi\n'
+        '      if [ "$A" = "$HOME_AUTH" ] && [ ! -r "$HOME_AUTH" ]; then continue; fi\n'
+        '      start_x11vnc "$D" "$A"\n'
+        '      FOUND_PORT="$(wait_for_port)"\n'
+        '      if [ -n "$FOUND_PORT" ]; then\n'
+        '        USED_DISP="$D"\n'
+        '        break 2\n'
+        '      fi\n'
+        '    done\n'
+        '  done\n'
         'fi\n'
         'if [ -n "$FOUND_PORT" ]; then\n'
         '  VPID="$(cat "$PIDFILE" 2>/dev/null | tr -dc "0-9")"\n'
@@ -210,10 +237,11 @@ def build_x11vnc_launch_command(
         '  echo "SSHPILOT_VNC_PORT=$FOUND_PORT"\n'
         '  echo "SSHPILOT_VNC_PID=$VPID"\n'
         '  echo "SSHPILOT_VNC_BIN=$VNC_LABEL"\n'
+        '  if [ -n "$USED_DISP" ]; then echo "SSHPILOT_VNC_DISPLAY=$USED_DISP"; fi\n'
         '  exit 0\n'
         'fi\n'
         'ERR_LINE="$(tail -n 3 "$LOGFILE" 2>/dev/null | tr "\\n" " " | sed "s/[[:space:]]\\+/ /g")"\n'
-        'echo "SSHPILOT_VNC_ERR=${ERR_LINE:-x11vnc failed to start on display $VNC_DISP}"\n'
+        'echo "SSHPILOT_VNC_ERR=${ERR_LINE:-x11vnc failed to start}"\n'
         'exit 1\n'
     )
     return f"sh -c {shlex.quote(script)}"

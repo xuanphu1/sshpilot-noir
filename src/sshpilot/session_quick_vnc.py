@@ -435,7 +435,7 @@ class SessionQuickVncController:
         self, client, conn_id: ConnectionId
     ) -> QuickVncRemoteResult:
         custom_cmd = self._get_setting("vnc.remote_command", "")
-        display = self._get_setting("vnc.display", ":0") or ":0"
+        display = self._get_setting("vnc.display", "auto") or "auto"
         remote_cmd = build_x11vnc_launch_command(
             custom_command=custom_cmd,
             display=display,

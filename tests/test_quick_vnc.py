@@ -143,6 +143,71 @@ def test_remote_sh_script_prefers_vnc32_and_reuses_running_instance(tmp_path: Pa
                 pass
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell test")
+def test_remote_sh_script_auto_picks_display_1_for_system_x11vnc_and_display_0_for_vnc32(
+    tmp_path: Path,
+) -> None:
+    # 1. System x11vnc (hl/cd Ubuntu hosts): only succeeds on -display :1
+    fake_home = tmp_path / "home_vq2"
+    fake_home.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    pid_record = tmp_path / "sys_vnc.pid"
+    args_record = tmp_path / "sys_vnc.args"
+
+    sys_x11vnc = fake_bin / "x11vnc"
+    sys_x11vnc.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> {args_record}\n'
+        'case "$*" in\n'
+        '  *"-display :1"*)\n'
+        f'    echo $$ > {pid_record}\n'
+        '    echo "PORT=5900"\n'
+        '    sleep 15\n'
+        '    ;;\n'
+        '  *)\n'
+        '    echo "XOpenDisplay failed" >&2\n'
+        '    exit 1\n'
+        '    ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    sys_x11vnc.chmod(sys_x11vnc.stat().st_mode | stat.S_IXUSR)
+
+    env = dict(os.environ)
+    env["HOME"] = str(fake_home)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+    tag = f"quickvnc_disp_{os.getpid()}"
+    cmd = build_x11vnc_launch_command(display="auto").replace(
+        "id -u 2>/dev/null || echo 0", f"echo {tag}"
+    )
+
+    spawned_pid: Optional[int] = None
+    try:
+        proc = subprocess.run(
+            ["sh", "-c", cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        res = parse_x11vnc_launch_output(proc.stdout, proc.stderr, proc.returncode)
+        assert res.ok is True, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        assert res.remote_port == 5900
+        assert "SSHPILOT_VNC_DISPLAY=:1" in proc.stdout
+        if pid_record.is_file():
+            spawned_pid = int(pid_record.read_text(encoding="utf-8").strip())
+    finally:
+        if spawned_pid is not None:
+            try:
+                os.kill(spawned_pid, 15)
+            except OSError:
+                pass
+        for suffix in (".pid", ".log"):
+            Path(f"/tmp/sshpilot-x11vnc-{tag}{suffix}").unlink(missing_ok=True)
+
+
 def test_probe_vnc_rfb_banner_live_and_closed() -> None:
     # 1. Live RFB server
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
