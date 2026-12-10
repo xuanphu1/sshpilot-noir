@@ -131,6 +131,7 @@ class HeadlessConnectionView:
         #: The SSH configuration root the daemon loaded this record from.
         #: Decides which file (if any) a launch names with ``-F``.
         self.config_root: str = _string(config_root)
+        self._jump_route_overlay_path: Optional[str] = None
         self._effective_config: Optional[Dict[str, Any]] = None
         self._configured_directives: Optional[Dict[str, Any]] = None
         #: The composed Settings ▸ SSH Options fragment, set by the launch
@@ -402,6 +403,12 @@ class HeadlessConnectionView:
                 return candidate
         return ""
 
+    def set_jump_route_overlay_path(self, path: Optional[str]) -> None:
+        self._jump_route_overlay_path = path
+        self._effective_config = None
+        self._configured_directives = None
+        self._effective_username = None
+
     def _resolve_config_override_path(self) -> Optional[str]:
         """The file a launch names with ``-F``, or ``None`` for no ``-F``.
 
@@ -412,6 +419,9 @@ class HeadlessConnectionView:
         a terminal (see ``launch_config_file``). A typed, unsaved target has
         a private file of its own and always uses it.
         """
+        if self._jump_route_overlay_path and os.path.exists(self._jump_route_overlay_path):
+            return self._jump_route_overlay_path
+
         def _existing(path: str) -> Optional[str]:
             if not path:
                 return None
@@ -576,6 +586,7 @@ class DaemonConnectionLaunchProvider:
         headless_settings: Any = None,
         identity_env: Optional[Callable[[Dict[str, str]], Dict[str, str]]] = None,
         config_root: Optional[Callable[[], Any]] = None,
+        jump_route_runtime: Any = None,
     ) -> None:
         if resolver is None:
             raise ValueError("a connection resolver is required")
@@ -590,6 +601,50 @@ class DaemonConnectionLaunchProvider:
         # environment (effective ``SSH_AUTH_SOCK``) to every spawned OpenSSH
         # command.  Optional so legacy tests/compositions keep working.
         self._identity_env = identity_env
+        self._jump_route_runtime = jump_route_runtime
+
+    def _get_jump_route_runtime(self):
+        if self._jump_route_runtime is None:
+            from .jump_route_runtime import JumpRouteRuntime
+
+            self._jump_route_runtime = JumpRouteRuntime()
+        return self._jump_route_runtime
+
+    def _load_jump_route_config(self):
+        from ..core.ssh.jump_route import JUMP_ROUTE_SETTING_KEY, JumpRouteConfig
+
+        for source in (self._headless_settings, self._app_config_view):
+            if source is None:
+                continue
+            getter = getattr(source, "get_setting", None)
+            if callable(getter):
+                try:
+                    raw = getter(JUMP_ROUTE_SETTING_KEY, None)
+                    if raw is not None:
+                        return JumpRouteConfig.from_dict(raw)
+                except Exception:
+                    pass
+        return JumpRouteConfig()
+
+    def _apply_jump_route_override(self, connection: HeadlessConnectionView) -> None:
+        cfg = self._load_jump_route_config()
+        if not cfg.is_active:
+            return
+        try:
+            base_config = connection._resolve_config_override_path()
+            if not base_config and self._config_root is not None:
+                root_val = self._config_root()
+                if root_val:
+                    base_config = str(root_val)
+            resolution = self._get_jump_route_runtime().resolve_overlay_for_launch(
+                connection.id,
+                cfg,
+                base_config_path=base_config,
+            )
+            if resolution is not None:
+                connection.set_jump_route_overlay_path(resolution.overlay_path)
+        except Exception:
+            logger.debug("Jump route overlay resolution failed", exc_info=True)
 
     def _apply_identity_env(self, environment: Dict[str, str]) -> Dict[str, str]:
         if self._identity_env is None:
@@ -764,6 +819,7 @@ class DaemonConnectionLaunchProvider:
         from ..ssh_connection_builder import ConnectionContext, build_ssh_connection
 
         app_config = self._get_app_config()
+        self._apply_jump_route_override(connection)
         self._refuse_shell_text_in_host_names(connection)
         connection.resolved_identity_files = (
             connection.collect_identity_file_candidates()

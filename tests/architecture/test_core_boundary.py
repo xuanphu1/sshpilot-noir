@@ -118,6 +118,12 @@ ALLOWED: frozenset[tuple[str, str, str]] = frozenset(
         ("session_forward_panel.py", "forwards.runtime_rules", "RuntimeForwardStatus"),
         ("session_forward_panel.py", "forwards.runtime_rules", "RuntimeForwardType"),
         ("session_forward_panel.py", "forwards.runtime_rules", "format_forward_visualization"),
+        # -- jump route failover & quick-switch (pure model/formatter) --
+        ("jump_route_switcher.py", "ssh.jump_route", "JUMP_ROUTE_SETTING_KEY"),
+        ("jump_route_switcher.py", "ssh.jump_route", "JumpRouteConfig"),
+        ("jump_route_switcher.py", "ssh.jump_route", "JumpRouteMode"),
+        ("jump_route_switcher.py", "ssh.jump_route", "format_jump_route_badge"),
+        ("jump_route_switcher.py", "ssh.jump_route", "validate_jump_alias"),
         ("session_forward_panel.py", "forwards.runtime_rules", "is_exposed_bind_host"),
         # -- transfer conflict-policy mapping ---------------------------
         ("file_manager_window.py", "transfers", "OverwritePolicy"),

@@ -4153,6 +4153,25 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         self._update_fullscreen_button_tooltip()
         self._headerbar_end_box.append(self.fullscreen_button)
 
+        try:
+            from .jump_route_switcher import JumpRouteSwitcherButton
+
+            self.jump_route_button = JumpRouteSwitcherButton(
+                config=self.config,
+                connections_provider=lambda: (
+                    self.connection_manager.get_connections()
+                    if getattr(self, "connection_manager", None) is not None
+                    else ()
+                ),
+                on_toast=lambda msg: self.show_toast(msg)
+                if hasattr(self, "show_toast")
+                else None,
+            )
+            self._headerbar_end_box.append(self.jump_route_button)
+        except Exception:
+            logger.debug("Could not initialize Jump Route switcher", exc_info=True)
+            self.jump_route_button = None
+
         self._headerbar_end_box.append(self._cmd_blocks_toggle_btn)
         self._headerbar_end_box.append(self._terminal_theme_menu_button)
         self._headerbar_end_box.append(self._headerbar_theme_menu_button)

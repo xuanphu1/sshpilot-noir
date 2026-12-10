@@ -560,3 +560,53 @@ def test_first_upload_coalesces_async_sftp_connect_and_waits_for_ready(tmp_path)
 
     panel.cleanup()
     fake_win.destroy()
+
+
+def test_jump_route_switcher_button_modes_and_quick_swap():
+    from sshpilot.core.ssh.jump_route import JUMP_ROUTE_SETTING_KEY, JumpRouteMode
+    from sshpilot.jump_route_switcher import JumpRouteSwitcherButton
+
+    store: dict = {}
+
+    class _FakeConfig:
+        def get_setting(self, key, default=None):
+            return store.get(key, default)
+
+        def set_setting(self, key, value):
+            store[key] = value
+
+    conns = [
+        types.SimpleNamespace(
+            id="vq-50", nickname="vq-50", host="vq-50", hostname="86.38.200.50",
+            port=31999, protocol="ssh", data={"proxy_jump": ["llq176"]},
+        ),
+        types.SimpleNamespace(
+            id="qcvq1m", nickname="qcvq1m", host="qcvq1m", hostname="86.38.200.50",
+            port=31999, protocol="ssh", data={"proxy_jump": ["vht"]},
+        ),
+    ]
+    toasts: List[str] = []
+    btn = JumpRouteSwitcherButton(
+        config=_FakeConfig(),
+        connections_provider=lambda: conns,
+        on_toast=toasts.append,
+    )
+    assert btn._button_label.get_text() == "Route"
+
+    btn._primary_entry.set_text("vq-50")
+    btn._backup_entry.set_text("qcvq1m")
+    btn._mode_buttons[JumpRouteMode.AUTO].set_active(True)
+    assert store[JUMP_ROUTE_SETTING_KEY]["mode"] == "auto"
+    assert store[JUMP_ROUTE_SETTING_KEY]["primary"] == "vq-50"
+    assert store[JUMP_ROUTE_SETTING_KEY]["backup"] == "qcvq1m"
+    assert "vq-50" in btn._button_label.get_text()
+
+    # Quick-swap toggles to Force Backup, then back to Force Primary.
+    btn._on_quick_swap_clicked(None)
+    assert store[JUMP_ROUTE_SETTING_KEY]["mode"] == "backup"
+    assert btn._button_label.get_text() == "Via: qcvq1m"
+
+    btn._on_quick_swap_clicked(None)
+    assert store[JUMP_ROUTE_SETTING_KEY]["mode"] == "primary"
+    assert btn._button_label.get_text() == "Via: vq-50"
+    assert len(toasts) == 3
