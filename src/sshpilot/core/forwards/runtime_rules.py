@@ -52,6 +52,7 @@ class RuntimeForwardRule:
     forward_id: Optional[str] = None
     error_message: str = ""
     lifetime: str = LIFETIME_SESSION_ONLY
+    via_connection_id: Optional[str] = None
 
     @property
     def is_live(self) -> bool:

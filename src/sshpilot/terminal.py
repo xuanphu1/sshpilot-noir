@@ -732,6 +732,7 @@ class TerminalWidget(Gtk.Box):
         self._session_file_transfer_panel = None
         self._session_forward_panel = None
         self._session_forward_manager = None
+        self._session_quick_vnc = None
         self._init_session_tools_chrome()
 
         self.container_box.append(self.terminal_stack)
@@ -851,6 +852,7 @@ class TerminalWidget(Gtk.Box):
             toolbar.connect(
                 "port-forwarding-toggled", self._on_toolbar_port_forwarding_toggled
             )
+            toolbar.connect("quick-vnc-requested", self._on_toolbar_quick_vnc)
             toolbar.connect(
                 "connection-settings-requested", self._on_toolbar_connection_settings
             )
@@ -1039,6 +1041,52 @@ class TerminalWidget(Gtk.Box):
         else:
             container.set_port_forwarding_visible(False)
 
+    def _ensure_session_quick_vnc(self):
+        if self._session_quick_vnc is not None:
+            return self._session_quick_vnc
+        try:
+            from .session_quick_vnc import SessionQuickVncController
+
+            def _get_client():
+                root = self._resolve_main_window()
+                return getattr(root, "client", None) if root is not None else None
+
+            def _get_config():
+                root = self._resolve_main_window()
+                return getattr(root, "config", None) if root is not None else None
+
+            def _get_forward_manager():
+                self._ensure_session_forward_panel()
+                return getattr(self, "_session_forward_manager", None)
+
+            def _on_state_changed(busy: bool, active: bool) -> None:
+                toolbar = getattr(self, "session_toolbar", None)
+                if toolbar is not None and hasattr(toolbar, "set_quick_vnc_state"):
+                    toolbar.set_quick_vnc_state(busy=busy, active=active)
+
+            controller = SessionQuickVncController(
+                connection=self.connection,
+                session_label=self._session_display_label(),
+                client_provider=_get_client,
+                forward_manager_provider=_get_forward_manager,
+                config_provider=_get_config,
+                on_toast=self._show_session_toast,
+                on_state_changed=_on_state_changed,
+                on_open_forward_panel=self.open_session_port_forwarding_panel,
+            )
+            self._session_quick_vnc = controller
+            return controller
+        except Exception:
+            logger.error("Failed to initialize Quick VNC controller", exc_info=True)
+            return None
+
+    def _on_toolbar_quick_vnc(self, _toolbar=None) -> None:
+        if not self.is_connected:
+            return
+        controller = self._ensure_session_quick_vnc()
+        if controller is not None:
+            controller.launch()
+
     def _on_toolbar_connection_settings(self, _toolbar=None) -> None:
         root = self._resolve_main_window()
         conn = getattr(self, "connection", None)
@@ -1069,6 +1117,13 @@ class TerminalWidget(Gtk.Box):
 
     def cleanup_session_tools(self) -> None:
         """Tear down this session's temporary forwards and SFTP transfer panel."""
+        quick_vnc = getattr(self, "_session_quick_vnc", None)
+        if quick_vnc is not None:
+            try:
+                quick_vnc.cleanup()
+            except Exception:
+                logger.debug("Quick VNC cleanup failed", exc_info=True)
+
         manager = getattr(self, "_session_forward_manager", None)
         if manager is not None:
             try:

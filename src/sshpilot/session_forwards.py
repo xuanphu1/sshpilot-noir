@@ -260,6 +260,7 @@ class SessionForwardManager:
         destination_port: object = None,
         description: str = "",
         auto_start: bool = True,
+        via_connection_id: Optional[str] = None,
     ) -> Tuple[Optional[RuntimeForwardRule], Optional[str]]:
         """Validate, register, and optionally start a new temporary tunnel."""
         self._cleaned_up = False
@@ -277,6 +278,9 @@ class SessionForwardManager:
         )
         if error is not None or rule is None:
             return None, error
+
+        if via_connection_id:
+            rule = rule.with_updates(via_connection_id=str(via_connection_id).strip())
 
         self._rules[rule.rule_id] = rule
         self._order.append(rule.rule_id)
@@ -335,7 +339,11 @@ class SessionForwardManager:
             )
             return msg
 
-        conn_id = _resolve_connection_id(self.connection)
+        conn_id = (
+            ConnectionId(str(rule.via_connection_id))
+            if getattr(rule, "via_connection_id", None)
+            else _resolve_connection_id(self.connection)
+        )
         if conn_id is None:
             msg = "Cannot start forwarding: no SSH connection identity available."
             self._set_rule(

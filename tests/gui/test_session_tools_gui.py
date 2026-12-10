@@ -212,18 +212,21 @@ def test_session_toolbar_buttons_and_connection_sensitivity():
     assert toolbar.upload_folder_button.get_sensitive() is True
     assert toolbar.file_transfer_button.get_sensitive() is True
     assert toolbar.port_forwarding_button.get_sensitive() is True
+    assert toolbar.quick_vnc_button.get_sensitive() is True
 
     events: List[tuple] = []
     toolbar.connect("upload-file-requested", lambda _t: events.append(("upload-file",)))
     toolbar.connect("upload-folder-requested", lambda _t: events.append(("upload-folder",)))
     toolbar.connect("file-transfer-toggled", lambda _t, v: events.append(("ft", v)))
     toolbar.connect("port-forwarding-toggled", lambda _t, v: events.append(("pf", v)))
+    toolbar.connect("quick-vnc-requested", lambda _t: events.append(("quick-vnc",)))
     toolbar.connect("connection-settings-requested", lambda _t: events.append(("settings",)))
 
     toolbar.upload_file_button.emit("clicked")
     toolbar.upload_folder_button.emit("clicked")
     toolbar.file_transfer_button.set_active(True)
     toolbar.port_forwarding_button.set_active(True)
+    toolbar.quick_vnc_button.emit("clicked")
     toolbar.connection_settings_button.emit("clicked")
 
     assert events == [
@@ -231,8 +234,16 @@ def test_session_toolbar_buttons_and_connection_sensitivity():
         ("upload-folder",),
         ("ft", True),
         ("pf", True),
+        ("quick-vnc",),
         ("settings",),
     ]
+
+    toolbar.set_quick_vnc_state(busy=True, active=False)
+    assert toolbar.quick_vnc_button.has_css_class("session-tools-vnc-busy") is True
+    toolbar.set_quick_vnc_state(busy=False, active=True)
+    assert toolbar.quick_vnc_button.has_css_class("session-tools-vnc-active") is True
+    toolbar.set_quick_vnc_state(busy=False, active=False)
+    assert toolbar.quick_vnc_button.has_css_class("session-tools-vnc-active") is False
 
     toolbar.set_active_forward_count(2)
     toolbar.set_active_transfer_count(1)
@@ -246,6 +257,7 @@ def test_session_toolbar_buttons_and_connection_sensitivity():
     assert toolbar.upload_folder_button.get_sensitive() is False
     assert toolbar.file_transfer_button.get_sensitive() is False
     assert toolbar.port_forwarding_button.get_sensitive() is False
+    assert toolbar.quick_vnc_button.get_sensitive() is False
 
 
 def test_session_tools_container_independent_collapse_and_split():

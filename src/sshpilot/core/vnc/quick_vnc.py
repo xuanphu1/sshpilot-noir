@@ -1,0 +1,499 @@
+"""Pure GTK-free helpers for One-Click Quick VNC.
+
+Handles:
+- Building a portable POSIX ``sh`` launcher that detects ``~/vnc32/x11vnc``
+  (e.g. vrsVQ1 portable 32-bit bundle) or system ``x11vnc``, reuses an already
+  running instance when possible, starts ``x11vnc`` detached with
+  ``-forever -shared -nopw``, and prints the listening TCP port.
+- Parsing the structured remote output.
+- Choosing an available local loopback port (5900..5999).
+- Probing the forwarded endpoint for a live VNC ``RFB `` greeting banner so
+  SSH servers with ``AllowTcpForwarding no`` can be detected cleanly.
+- Resolving a jump-host forwarding fallback (``ProxyJump`` last hop -> target IP).
+- Detecting the best local VNC viewer across Linux (native + Flatpak host),
+  macOS, and Windows.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Callable, Iterable, Optional, Sequence, Tuple
+
+from ..forwards.runtime_rules import (
+    DEFAULT_LOCAL_BIND_HOST,
+    LOOPBACK_ALIASES,
+    normalize_host_text,
+    probe_local_port_available,
+)
+
+DEFAULT_VNC_PORT_START = 5900
+DEFAULT_VNC_PORT_END = 5999
+
+_PORT_LINE_RE = re.compile(r"^SSHPILOT_VNC_PORT=(\d+)\s*$")
+_PID_LINE_RE = re.compile(r"^SSHPILOT_VNC_PID=(\d+)\s*$")
+_BIN_LINE_RE = re.compile(r"^SSHPILOT_VNC_BIN=(.+?)\s*$")
+_STATUS_LINE_RE = re.compile(r"^SSHPILOT_VNC_STATUS=([A-Z_]+)\s*$")
+_FWD_DISABLED_LINE_RE = re.compile(r"^SSHPILOT_VNC_FWD_DISABLED=([01])\s*$")
+_ERR_LINE_RE = re.compile(r"^SSHPILOT_VNC_ERR=(.+?)\s*$")
+_RAW_X11VNC_PORT_RE = re.compile(r"(?:^|\b)PORT=(\d{2,5})(?:\b|$)")
+
+
+@dataclass(frozen=True)
+class QuickVncRemoteResult:
+    """Outcome of starting or locating remote ``x11vnc``."""
+
+    ok: bool
+    remote_port: Optional[int] = None
+    status: str = ""  # STARTED | REUSED | EXISTING | ERROR
+    binary: str = ""
+    remote_pid: Optional[int] = None
+    tcp_forwarding_disabled: bool = False
+    error: str = ""
+
+    @property
+    def is_managed_forever(self) -> bool:
+        """True when ``x11vnc`` was started by Quick VNC with ``-forever -shared``."""
+        return self.status in {"STARTED", "REUSED"}
+
+
+def build_x11vnc_launch_command(
+    *,
+    custom_command: str = "",
+    display: str = ":0",
+) -> str:
+    """Return a POSIX ``sh`` snippet that starts (or reuses) remote ``x11vnc``.
+
+    The snippet never leaves stdout/stderr attached to the background daemon so
+    non-interactive ``ssh`` command channels exit promptly once ``PORT=...`` is
+    confirmed.
+    """
+    safe_display = (display or ":0").strip() or ":0"
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", safe_display):
+        safe_display = ":0"
+
+    custom = (custom_command or "").strip()
+    custom_line = (
+        f"CUSTOM_CMD={shlex.quote(custom)}\n" if custom else "CUSTOM_CMD=''\n"
+    )
+
+    script = (
+        f"{custom_line}"
+        f"VNC_DISP={shlex.quote(safe_display)}\n"
+        'UID_TAG="$(id -u 2>/dev/null || echo 0)"\n'
+        'PIDFILE="/tmp/sshpilot-x11vnc-${UID_TAG}.pid"\n'
+        'LOGFILE="/tmp/sshpilot-x11vnc-${UID_TAG}.log"\n'
+        '\n'
+        'extract_port() {\n'
+        '  sed -n \'s/^PORT=\\([0-9][0-9]*\\).*/\\1/p\' "$1" 2>/dev/null | tail -n 1\n'
+        '}\n'
+        'if grep -qiE \'^[[:space:]]*AllowTcpForwarding[[:space:]]+no([[:space:]]|#|$)\' /etc/ssh/sshd_config 2>/dev/null; then\n'
+        '  echo "SSHPILOT_VNC_FWD_DISABLED=1"\n'
+        'fi\n'
+        '\n'
+        '# 1. Reuse Quick VNC managed x11vnc if still alive\n'
+        'if [ -f "$PIDFILE" ]; then\n'
+        '  OLD_PID="$(cat "$PIDFILE" 2>/dev/null | tr -dc "0-9")"\n'
+        '  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then\n'
+        '    OLD_PORT="$(extract_port "$LOGFILE")"\n'
+        '    if [ -n "$OLD_PORT" ]; then\n'
+        '      echo "SSHPILOT_VNC_STATUS=REUSED"\n'
+        '      echo "SSHPILOT_VNC_PORT=$OLD_PORT"\n'
+        '      echo "SSHPILOT_VNC_PID=$OLD_PID"\n'
+        '      exit 0\n'
+        '    fi\n'
+        '  fi\n'
+        'fi\n'
+        '\n'
+        '# 2. Detect an already-listening x11vnc started manually by the user\n'
+        'EXISTING_PORT=""\n'
+        'if command -v ss >/dev/null 2>&1; then\n'
+        '  EXISTING_PORT="$(ss -tlnp 2>/dev/null | awk \'/x11vnc/ {print $4}\' | sed -n \'s/.*:\\(59[0-9][0-9]\\)$/\\1/p\' | head -n 1)"\n'
+        'elif command -v netstat >/dev/null 2>&1; then\n'
+        '  EXISTING_PORT="$(netstat -tlnp 2>/dev/null | awk \'/x11vnc/ {print $4}\' | sed -n \'s/.*:\\(59[0-9][0-9]\\)$/\\1/p\' | head -n 1)"\n'
+        'fi\n'
+        'if [ -n "$EXISTING_PORT" ]; then\n'
+        '  echo "SSHPILOT_VNC_STATUS=EXISTING"\n'
+        '  echo "SSHPILOT_VNC_PORT=$EXISTING_PORT"\n'
+        '  exit 0\n'
+        'fi\n'
+        '\n'
+        '# 3. Locate x11vnc binary (prefer ~/vnc32/x11vnc for vrsVQ1, then PATH)\n'
+        'VNC_DIR=""\n'
+        'VNC_BIN=""\n'
+        'VNC_LABEL=""\n'
+        'if [ -n "$CUSTOM_CMD" ]; then\n'
+        '  VNC_LABEL="$CUSTOM_CMD"\n'
+        'elif [ -x "$HOME/vnc32/x11vnc" ]; then\n'
+        '  VNC_DIR="$HOME/vnc32"\n'
+        '  VNC_BIN="./x11vnc"\n'
+        '  VNC_LABEL="$HOME/vnc32/x11vnc"\n'
+        'elif [ -x "./vnc32/x11vnc" ]; then\n'
+        '  VNC_DIR="./vnc32"\n'
+        '  VNC_BIN="./x11vnc"\n'
+        '  VNC_LABEL="./vnc32/x11vnc"\n'
+        'elif command -v x11vnc >/dev/null 2>&1; then\n'
+        '  VNC_BIN="$(command -v x11vnc)"\n'
+        '  VNC_LABEL="$VNC_BIN"\n'
+        'elif [ -x "/usr/bin/x11vnc" ]; then\n'
+        '  VNC_BIN="/usr/bin/x11vnc"\n'
+        '  VNC_LABEL="$VNC_BIN"\n'
+        'elif [ -x "/usr/local/bin/x11vnc" ]; then\n'
+        '  VNC_BIN="/usr/local/bin/x11vnc"\n'
+        '  VNC_LABEL="$VNC_BIN"\n'
+        'else\n'
+        '  echo "SSHPILOT_VNC_ERR=NOT_FOUND"\n'
+        '  exit 127\n'
+        'fi\n'
+        '\n'
+        'start_x11vnc() {\n'
+        '  AUTH_MODE="$1"\n'
+        '  : > "$LOGFILE"\n'
+        '  if [ -n "$CUSTOM_CMD" ]; then\n'
+        '    nohup sh -c "$CUSTOM_CMD" </dev/null >"$LOGFILE" 2>&1 &\n'
+        '    echo $! > "$PIDFILE"\n'
+        '    return 0\n'
+        '  fi\n'
+        '  if [ "$AUTH_MODE" = "guess" ]; then\n'
+        '    set -- -display "$VNC_DISP" -auth guess -forever -shared -nopw\n'
+        '  elif [ -f "$HOME/.Xauthority" ]; then\n'
+        '    set -- -display "$VNC_DISP" -auth "$HOME/.Xauthority" -forever -shared -nopw\n'
+        '  else\n'
+        '    set -- -display "$VNC_DISP" -forever -shared -nopw\n'
+        '  fi\n'
+        '  if [ -n "$VNC_DIR" ]; then\n'
+        '    (cd "$VNC_DIR" && LD_LIBRARY_PATH=".:${LD_LIBRARY_PATH:-}" exec nohup "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1) &\n'
+        '  else\n'
+        '    nohup "$VNC_BIN" "$@" </dev/null >"$LOGFILE" 2>&1 &\n'
+        '  fi\n'
+        '  echo $! > "$PIDFILE"\n'
+        '}\n'
+        '\n'
+        'wait_for_port() {\n'
+        '  VPID="$(cat "$PIDFILE" 2>/dev/null | tr -dc "0-9")"\n'
+        '  i=0\n'
+        '  while [ "$i" -lt 30 ]; do\n'
+        '    FOUND_PORT="$(extract_port "$LOGFILE")"\n'
+        '    if [ -n "$FOUND_PORT" ]; then\n'
+        '      echo "$FOUND_PORT"\n'
+        '      return 0\n'
+        '    fi\n'
+        '    if [ -n "$VPID" ] && ! kill -0 "$VPID" 2>/dev/null; then\n'
+        '      return 1\n'
+        '    fi\n'
+        '    (sleep 0.2 2>/dev/null || sleep 1)\n'
+        '    i=$((i + 1))\n'
+        '  done\n'
+        '  FOUND_PORT="$(extract_port "$LOGFILE")"\n'
+        '  if [ -n "$FOUND_PORT" ]; then\n'
+        '    echo "$FOUND_PORT"\n'
+        '    return 0\n'
+        '  fi\n'
+        '  return 1\n'
+        '}\n'
+        '\n'
+        'start_x11vnc "default"\n'
+        'FOUND_PORT="$(wait_for_port)"\n'
+        'if [ -z "$FOUND_PORT" ] && [ -z "$CUSTOM_CMD" ]; then\n'
+        '  start_x11vnc "guess"\n'
+        '  FOUND_PORT="$(wait_for_port)"\n'
+        'fi\n'
+        'if [ -n "$FOUND_PORT" ]; then\n'
+        '  VPID="$(cat "$PIDFILE" 2>/dev/null | tr -dc "0-9")"\n'
+        '  echo "SSHPILOT_VNC_STATUS=STARTED"\n'
+        '  echo "SSHPILOT_VNC_PORT=$FOUND_PORT"\n'
+        '  echo "SSHPILOT_VNC_PID=$VPID"\n'
+        '  echo "SSHPILOT_VNC_BIN=$VNC_LABEL"\n'
+        '  exit 0\n'
+        'fi\n'
+        'ERR_LINE="$(tail -n 3 "$LOGFILE" 2>/dev/null | tr "\\n" " " | sed "s/[[:space:]]\\+/ /g")"\n'
+        'echo "SSHPILOT_VNC_ERR=${ERR_LINE:-x11vnc failed to start on display $VNC_DISP}"\n'
+        'exit 1\n'
+    )
+    return f"sh -c {shlex.quote(script)}"
+
+
+def parse_x11vnc_launch_output(
+    stdout: str,
+    stderr: str = "",
+    exit_code: Optional[int] = 0,
+) -> QuickVncRemoteResult:
+    """Parse structured output emitted by :func:`build_x11vnc_launch_command`."""
+    port: Optional[int] = None
+    pid: Optional[int] = None
+    status = ""
+    binary = ""
+    fwd_disabled = False
+    err = ""
+
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _PORT_LINE_RE.match(line)
+        if m:
+            port = int(m.group(1))
+            continue
+        m = _PID_LINE_RE.match(line)
+        if m:
+            pid = int(m.group(1))
+            continue
+        m = _BIN_LINE_RE.match(line)
+        if m:
+            binary = m.group(1).strip()
+            continue
+        m = _STATUS_LINE_RE.match(line)
+        if m:
+            status = m.group(1).strip()
+            continue
+        m = _FWD_DISABLED_LINE_RE.match(line)
+        if m:
+            fwd_disabled = m.group(1) == "1"
+            continue
+        m = _ERR_LINE_RE.match(line)
+        if m:
+            err = m.group(1).strip()
+            continue
+
+    if port is None:
+        raw_match = _RAW_X11VNC_PORT_RE.search(stdout or "")
+        if raw_match:
+            port = int(raw_match.group(1))
+
+    if port is not None and 1 <= port <= 65535 and not err:
+        return QuickVncRemoteResult(
+            ok=True,
+            remote_port=port,
+            status=status or "STARTED",
+            binary=binary,
+            remote_pid=pid,
+            tcp_forwarding_disabled=fwd_disabled,
+        )
+
+    if err == "NOT_FOUND" or exit_code == 127:
+        return QuickVncRemoteResult(
+            ok=False,
+            status="ERROR",
+            error="x11vnc not found on remote host (checked ~/vnc32/x11vnc and PATH).",
+        )
+
+    detail = err or (stderr or "").strip() or (stdout or "").strip()
+    if not detail:
+        detail = f"Failed to start remote x11vnc (exit code {exit_code})."
+    return QuickVncRemoteResult(
+        ok=False,
+        status="ERROR",
+        binary=binary,
+        error=detail[:240],
+    )
+
+
+def pick_available_local_port(
+    *,
+    bind_host: str = DEFAULT_LOCAL_BIND_HOST,
+    start_port: int = DEFAULT_VNC_PORT_START,
+    end_port: int = DEFAULT_VNC_PORT_END,
+    reserved_ports: Iterable[int] = (),
+    probe_fn: Callable[[str, int], Optional[str]] = probe_local_port_available,
+) -> Optional[int]:
+    """Return the first free local TCP port in ``[start_port, end_port]``."""
+    reserved = {int(p) for p in reserved_ports if p is not None}
+    for port in range(int(start_port), int(end_port) + 1):
+        if port in reserved:
+            continue
+        if probe_fn(bind_host, port) is None:
+            return port
+    return None
+
+
+def probe_vnc_rfb_banner(
+    host: str,
+    port: int,
+    *,
+    timeout: float = 2.5,
+) -> Tuple[bool, str]:
+    """Check whether a VNC server responds with an ``RFB `` banner on *host:port*.
+
+    Returns ``(True, banner)`` when verified, or ``(False, reason)`` where
+    ``reason == "closed_by_remote"`` indicates the local SSH listener accepted
+    the socket and immediately closed it (typical when remote ``sshd`` rejects
+    ``direct-tcpip`` with ``administratively prohibited``).
+    """
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.create_connection((host, int(port)), timeout=max(0.2, float(timeout)))
+        sock.settimeout(max(0.2, float(timeout)))
+        data = sock.recv(16)
+        if not data:
+            return False, "closed_by_remote"
+        if data.startswith(b"RFB "):
+            banner = data.decode("ascii", errors="replace").strip()
+            return True, banner
+        return False, "unexpected_banner"
+    except ConnectionResetError:
+        return False, "closed_by_remote"
+    except socket.timeout:
+        return False, "timeout"
+    except OSError as exc:
+        return False, str(exc) or "connect_failed"
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _strip_jump_hop_alias(hop: str) -> str:
+    tok = (hop or "").strip()
+    if not tok or tok.lower() == "none":
+        return ""
+    if tok.lower().startswith("ssh://"):
+        tok = tok[6:]
+    tok = tok.split("/", 1)[0]
+    if "@" in tok:
+        tok = tok.rsplit("@", 1)[1]
+    if tok.startswith("[") and "]" in tok:
+        tok = tok[1 : tok.index("]")]
+    elif tok.count(":") == 1:
+        host_part, port_part = tok.rsplit(":", 1)
+        if port_part.isdigit():
+            tok = host_part
+    return tok.strip()
+
+
+def resolve_jump_fallback_target(
+    proxy_jump: Sequence[str] | str | None,
+    target_hostname: str,
+) -> Optional[Tuple[str, str]]:
+    """Resolve ``(jump_connection_alias, target_host)`` for ProxyJump forwarding.
+
+    When a leaf host (e.g. ``hl-t43-vrsVQ1`` at ``192.168.100.68`` with
+    ``ProxyJump hl-t43``) forbids TCP forwarding in its own ``sshd_config``,
+    forwarding through the last jump hop (``hl-t43`` -> ``192.168.100.68:5900``)
+    reaches ``x11vnc`` directly without relying on the leaf ``sshd``.
+    """
+    if not proxy_jump:
+        return None
+    if isinstance(proxy_jump, str):
+        raw_hops = [part.strip() for part in re.split(r"[\s,]+", proxy_jump) if part.strip()]
+    else:
+        raw_hops = []
+        for item in proxy_jump:
+            raw_hops.extend(
+                part.strip() for part in re.split(r"[\s,]+", str(item or "")) if part.strip()
+            )
+
+    hops = [_strip_jump_hop_alias(h) for h in raw_hops]
+    hops = [h for h in hops if h]
+    if not hops:
+        return None
+
+    target = normalize_host_text(target_hostname)
+    if not target or target.lower() in LOOPBACK_ALIASES:
+        return None
+
+    return hops[-1], target
+
+
+def detect_local_vnc_viewer(
+    host: str,
+    port: int,
+    *,
+    platform: Optional[str] = None,
+    is_flatpak: bool = False,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    host_which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    path_exists_fn: Optional[Callable[[str], bool]] = None,
+) -> Optional[Tuple[str, Tuple[str, ...]]]:
+    """Return ``(viewer_name, argv)`` for the preferred installed VNC viewer."""
+    plat = platform or sys.platform
+    which = which_fn or shutil.which
+    endpoint = f"{host}:{int(port)}"
+    uri = f"vnc://{endpoint}"
+
+    if plat == "darwin":
+        return "Screen Sharing", ("open", uri)
+
+    if plat == "win32":
+        exists = path_exists_fn or os.path.isfile
+        for exe in ("vncviewer.exe", "vncviewer", "tvnviewer.exe"):
+            found = which(exe)
+            if found:
+                return os.path.basename(found), (found, endpoint)
+        win_candidates = (
+            r"C:\Program Files\TigerVNC\vncviewer.exe",
+            r"C:\Program Files\RealVNC\VNC Viewer\vncviewer.exe",
+            r"C:\Program Files\TightVNC\tvnviewer.exe",
+            r"C:\Program Files (x86)\TightVNC\tvnviewer.exe",
+        )
+        for cand in win_candidates:
+            if exists(cand):
+                return os.path.basename(cand), (cand, endpoint)
+        return None
+
+    # Linux / POSIX
+    linux_viewers = (
+        ("vncviewer", (endpoint,)),
+        ("xtigervncviewer", (endpoint,)),
+        ("gvncviewer", (endpoint,)),
+        ("remmina", ("-c", uri)),
+        ("krdc", (uri,)),
+        ("xdg-open", (uri,)),
+    )
+
+    if is_flatpak:
+        spawn = which("flatpak-spawn")
+        if spawn and host_which_fn is not None:
+            for name, args in linux_viewers:
+                resolved = host_which_fn(name)
+                if resolved:
+                    return name, (spawn, "--host", resolved, *args)
+
+    for name, args in linux_viewers:
+        resolved = which(name)
+        if resolved:
+            return name, (resolved, *args)
+
+    return None
+
+
+def host_which_via_flatpak(name: str) -> Optional[str]:
+    """Resolve an executable on the Flatpak host via ``flatpak-spawn --host``."""
+    spawn = shutil.which("flatpak-spawn")
+    if not spawn or not name:
+        return None
+    try:
+        proc = subprocess.run(
+            [spawn, "--host", "sh", "-c", f"command -v {shlex.quote(name)}"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            found = (proc.stdout or "").strip().splitlines()
+            if found and found[0].strip():
+                return found[0].strip()
+    except Exception:
+        return None
+    return None
+
+
+def spawn_local_vnc_viewer(argv: Sequence[str]) -> None:
+    """Launch a local VNC viewer GUI process detached from SSH Pilot."""
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    subprocess.Popen(list(argv), **kwargs)

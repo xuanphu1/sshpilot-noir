@@ -70,6 +70,12 @@ _SESSION_TOOLBAR_CSS = """
     color: @accent_fg_color;
     min-height: 15px;
 }
+.session-tools-vnc-active {
+    color: @success_color;
+}
+.session-tools-vnc-busy {
+    color: @warning_color;
+}
 """
 
 _css_installed_displays: set = set()
@@ -118,6 +124,7 @@ class SessionToolbar(Gtk.Box):
         "upload-folder-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "file-transfer-toggled": (GObject.SignalFlags.RUN_FIRST, None, (bool,)),
         "port-forwarding-toggled": (GObject.SignalFlags.RUN_FIRST, None, (bool,)),
+        "quick-vnc-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "connection-settings-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
@@ -211,6 +218,20 @@ class SessionToolbar(Gtk.Box):
         self.port_forwarding_button.connect("toggled", self._on_port_forwarding_toggled)
         actions_box.append(self.port_forwarding_button)
 
+        # 5. Quick VNC (Start remote x11vnc, forward port, and launch local VNC viewer)
+        self.quick_vnc_button = Gtk.Button()
+        icon_utils.set_button_icon(self.quick_vnc_button, "computer-symbolic")
+        self.quick_vnc_button.add_css_class("flat")
+        label_icon_button(
+            self.quick_vnc_button,
+            _("Quick VNC (Start x11vnc, Forward & Open Viewer)"),
+        )
+        self.quick_vnc_button.set_focus_on_click(False)
+        self.quick_vnc_button.connect(
+            "clicked", lambda _btn: self.emit("quick-vnc-requested")
+        )
+        actions_box.append(self.quick_vnc_button)
+
         sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
         sep.set_margin_start(2)
         sep.set_margin_end(2)
@@ -239,6 +260,7 @@ class SessionToolbar(Gtk.Box):
             self.upload_folder_button,
             self.file_transfer_button,
             self.port_forwarding_button,
+            self.quick_vnc_button,
         )
         self.set_connected(False, state_name="connecting")
 
@@ -308,3 +330,19 @@ class SessionToolbar(Gtk.Box):
         n = max(0, int(count or 0))
         self._forward_badge.set_text(str(n))
         self._forward_badge.set_visible(n > 0)
+
+    def set_quick_vnc_state(self, *, busy: bool = False, active: bool = False) -> None:
+        self.quick_vnc_button.remove_css_class("session-tools-vnc-busy")
+        self.quick_vnc_button.remove_css_class("session-tools-vnc-active")
+        if busy:
+            self.quick_vnc_button.add_css_class("session-tools-vnc-busy")
+            self.quick_vnc_button.set_tooltip_text(_("Starting Quick VNC…"))
+        elif active:
+            self.quick_vnc_button.add_css_class("session-tools-vnc-active")
+            self.quick_vnc_button.set_tooltip_text(
+                _("Quick VNC active — click to open VNC Viewer")
+            )
+        else:
+            self.quick_vnc_button.set_tooltip_text(
+                _("Quick VNC (Start x11vnc, Forward & Open Viewer)")
+            )
