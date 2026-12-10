@@ -273,3 +273,24 @@ def test_jump_route_runtime_auto_failover_and_manual_modes(tmp_path: Path) -> No
     # 4. OFF mode -> no overlay at all.
     off_cfg = JumpRouteConfig(mode=JumpRouteMode.OFF, primary="vq-50", backup="qcvq1m")
     assert runtime.resolve_overlay_for_launch("hl-t26", off_cfg, base_config_path=str(base_cfg)) is None
+
+
+def test_jump_route_runtime_dir_uses_xdg_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sshpilot.daemon.jump_route_runtime import get_jump_route_runtime_dir
+
+    monkeypatch.setattr("sys.platform", "linux")
+    xdg_run = tmp_path / "run"
+    xdg_run.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_run))
+    resolved = get_jump_route_runtime_dir()
+    assert resolved == xdg_run / "sshpilot" / "jump-route"
+    assert "AppData" not in str(resolved)
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    xdg_state = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
+    fallback = get_jump_route_runtime_dir()
+    assert fallback == xdg_state / "sshpilot" / "jump-route"
+    assert "AppData" not in str(fallback)

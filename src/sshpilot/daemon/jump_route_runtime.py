@@ -31,7 +31,7 @@ from ..core.ssh.jump_route import (
     render_jump_route_overlay,
 )
 from ..core.ssh_config_effective import get_effective_ssh_config
-from ..platform.paths import get_runtime_dir, get_ssh_dir
+from ..platform.paths import get_runtime_dir, get_ssh_dir, get_state_dir
 
 logger = logging.getLogger(__name__)
 
@@ -244,9 +244,25 @@ def probe_jump_host(
         )
 
 
+def get_jump_route_runtime_dir() -> Path:
+    """Per-user private runtime directory for jump-route overlays and state.
+
+    Uses ``$XDG_RUNTIME_DIR/sshpilot/jump-route`` (or ``~/.local/state/sshpilot/jump-route``)
+    on POSIX, and ``%LOCALAPPDATA%/sshpilot/run`` on Windows.
+    """
+    if sys.platform == "win32":
+        return get_runtime_dir()
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        base = Path(xdg_runtime)
+        if base.is_dir() and os.access(base, os.W_OK | os.X_OK):
+            return base / "sshpilot" / "jump-route"
+    return get_state_dir() / "jump-route"
+
+
 def jump_route_state_path() -> Path:
     """Path to the small runtime status JSON updated by the daemon on launch."""
-    return get_runtime_dir() / "jump-route-state.json"
+    return get_jump_route_runtime_dir() / "jump-route-state.json"
 
 
 def read_jump_route_runtime_state() -> Dict[str, Any]:
@@ -270,7 +286,9 @@ class JumpRouteRuntime:
         effective_loader: Optional[Callable[..., Dict[str, Any]]] = None,
         cache_ttl: float = _PROBE_CACHE_TTL_SECONDS,
     ) -> None:
-        self._runtime_dir = Path(runtime_dir) if runtime_dir is not None else get_runtime_dir()
+        self._runtime_dir = (
+            Path(runtime_dir) if runtime_dir is not None else get_jump_route_runtime_dir()
+        )
         self._probe_fn = probe_fn or probe_jump_host
         self._effective_loader = effective_loader or get_effective_ssh_config
         self._cache_ttl = max(0.0, float(cache_ttl))
@@ -316,13 +334,21 @@ class JumpRouteRuntime:
         except Exception:
             return None
 
+    def _ensure_runtime_dir(self) -> None:
+        self._runtime_dir.mkdir(parents=True, exist_ok=True)
+        if sys.platform != "win32":
+            try:
+                os.chmod(self._runtime_dir, 0o700)
+            except Exception:
+                pass
+
     def _write_overlay_file(
         self,
         overridden_alias: str,
         chosen_alias: str,
         content: str,
     ) -> str:
-        self._runtime_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_runtime_dir()
         digest = hashlib.sha256(
             f"{overridden_alias.lower()}->{chosen_alias.lower()}".encode("utf-8")
         ).hexdigest()[:12]
@@ -349,7 +375,7 @@ class JumpRouteRuntime:
         detail: str,
     ) -> None:
         try:
-            self._runtime_dir.mkdir(parents=True, exist_ok=True)
+            self._ensure_runtime_dir()
             state_file = self._runtime_dir / "jump-route-state.json"
             payload = {
                 "mode": config.mode.value,
