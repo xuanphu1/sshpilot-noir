@@ -622,3 +622,60 @@ def test_jump_route_switcher_button_modes_and_quick_swap():
     assert store[JUMP_ROUTE_SETTING_KEY]["mode"] == "primary"
     assert btn._button_label.get_text() == "Via: vq-50"
     assert len(toasts) == 3
+
+
+def test_pyte_view_ctrl_shift_v_pastes_and_uses_mime_fallback():
+    from gi.repository import Gdk
+    from sshpilot.terminal_backend_pyte import PyteTerminalView
+
+    view = PyteTerminalView("pyte")
+    sent: List[bytes] = []
+    view.connect(
+        "commit",
+        lambda _v, data, _length: sent.append(
+            data if isinstance(data, bytes) else str(data).encode("utf-8")
+        ),
+    )
+
+    class _FakeBytes:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def get_data(self) -> bytes:
+            return self._data
+
+    class _FakeStream:
+        def __init__(self, payload: bytes) -> None:
+            self._chunks = [payload, b""]
+
+        def read_bytes(self, _size, _cancellable):
+            return _FakeBytes(self._chunks.pop(0))
+
+        def close(self, _cancellable):
+            return True
+
+    class _FakeClipboard:
+        def read_text_async(self, _cancellable, callback):
+            callback(self, None)
+
+        def read_text_finish(self, _result):
+            raise GLib.Error("text/plain conversion failed")
+
+        def read_async(self, mime_types, _prio, _cancellable, callback):
+            assert "text/plain;charset=utf-8" in mime_types
+            callback(self, None)
+
+        def read_finish(self, _result):
+            return _FakeStream(b"echo hello-from-browser\n"), "text/plain;charset=utf-8"
+
+    view.get_clipboard = lambda: _FakeClipboard()  # type: ignore[method-assign]
+
+    # Ctrl+Shift+V must trigger paste (NOT send raw 0x16 Ctrl+V byte).
+    handled = view._on_key_pressed(
+        None,
+        Gdk.KEY_V,
+        0,
+        Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK,
+    )
+    assert handled is True
+    assert sent == [b"echo hello-from-browser\r"]

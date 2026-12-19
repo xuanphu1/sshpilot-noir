@@ -1627,38 +1627,12 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         """Start non-visual services only after the first frame was displayed."""
         self._schedule_preferences_preload()
 
-        # Check for updates if enabled in preferences. Tips share the update
-        # banner's area, so when a startup check runs they wait for its result
-        # (or for the user to dismiss an update). When the check is disabled,
-        # surface tips on their own — otherwise "Show tips" appears broken.
+        # Upstream GitHub update checks are disabled in this custom build so
+        # users are never prompted to overwrite it with an upstream release.
         try:
-            from .installer_update_choice import apply_installer_choice
-            apply_installer_choice(self.config)
-            check_on_startup = self.config.get_setting('updates.check_on_startup', True)
-            if check_on_startup:
-                logger.debug("Checking for updates on startup")
-
-                def on_update_check_complete(latest_version):
-                    """Callback when startup update check completes.
-
-                    Always route through the result handler (even when there is
-                    no update) so the tips banner is surfaced once the update
-                    banner's area is known to be free. ``from_startup=True``
-                    keeps the silent check from raising a toast.
-                    """
-                    GLib.idle_add(
-                        self._handle_update_check_result, latest_version, True
-                    )
-
-                check_for_updates_async(on_update_check_complete)
-            else:
-                self._maybe_show_tips_banner()
-        except Exception as e:
-            logger.debug(f"Failed to check for updates on startup: {e}")
-            try:
-                self._maybe_show_tips_banner()
-            except Exception:
-                pass
+            self._maybe_show_tips_banner()
+        except Exception:
+            pass
 
         return False  # Don't repeat
 
@@ -4169,7 +4143,7 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
             )
             self._headerbar_end_box.append(self.jump_route_button)
         except Exception:
-            logger.debug("Could not initialize Jump Route switcher", exc_info=True)
+            logger.warning("Could not initialize Jump Route switcher", exc_info=True)
             self.jump_route_button = None
 
         self._headerbar_end_box.append(self._cmd_blocks_toggle_btn)

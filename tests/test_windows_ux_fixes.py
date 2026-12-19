@@ -99,3 +99,22 @@ def test_noir_crimson_css_avoids_stacked_terminal_wallpapers() -> None:
     # Terminal card/pane must not stack redundant CSS cover images over DrawingArea.
     assert ".terminal-card {" not in css
     assert css.count("background-image: url(") == 1
+
+
+def test_upstream_github_updates_are_disabled(monkeypatch) -> None:
+    from sshpilot import update_checker
+
+    def _forbid_network(*_args, **_kwargs):
+        raise AssertionError("Upstream GitHub network request must never run")
+
+    monkeypatch.setattr(update_checker, "urlopen", _forbid_network)
+
+    assert update_checker.UPSTREAM_UPDATES_DISABLED is True
+    assert "mfat/sshpilot" not in update_checker.GITHUB_API_URL
+    assert "mfat/sshpilot" not in update_checker.get_update_url()
+    assert update_checker.get_latest_version() is None
+    assert update_checker.check_for_updates() is None
+
+    results = []
+    update_checker.check_for_updates_async(results.append)
+    assert results == [None]

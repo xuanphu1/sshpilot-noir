@@ -16,9 +16,10 @@ from .platform_utils import is_macos, is_flatpak
 
 logger = logging.getLogger(__name__)
 
-GITHUB_API_URL = "https://api.github.com/repos/mfat/sshpilot/releases/latest"
-GITHUB_RELEASES_URL = "https://github.com/mfat/sshpilot/releases"
-FLATHUB_URL = "https://flathub.org/apps/io.github.mfat.sshpilot"
+UPSTREAM_UPDATES_DISABLED = True
+GITHUB_API_URL = ""
+GITHUB_RELEASES_URL = "https://github.com/xuanphu1/sshpilot-noir/releases"
+FLATHUB_URL = "https://github.com/xuanphu1/sshpilot-noir/releases"
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -73,11 +74,10 @@ def compare_versions(current: str, latest: str) -> bool:
 
 
 def get_latest_version() -> Optional[str]:
-    """Fetch the latest version from GitHub releases.
-    
-    Returns:
-        Latest version string (e.g., "4.5.0") or None if check fails
-    """
+    """Upstream update checks are disabled in this custom build."""
+    if UPSTREAM_UPDATES_DISABLED or not GITHUB_API_URL:
+        logger.debug("Upstream GitHub update check is disabled")
+        return None
     try:
         # Add User-Agent header to avoid GitHub API rate limiting
         headers = {
@@ -110,11 +110,9 @@ def get_latest_version() -> Optional[str]:
 
 
 def check_for_updates() -> Optional[str]:
-    """Check if a newer version is available.
-    
-    Returns:
-        Latest version string if update available, None otherwise
-    """
+    """Check if a newer version is available (disabled for upstream)."""
+    if UPSTREAM_UPDATES_DISABLED:
+        return None
     current_version = __version__
     latest_version = get_latest_version()
     
@@ -130,11 +128,14 @@ def check_for_updates() -> Optional[str]:
 
 
 def check_for_updates_async(callback):
-    """Check for updates in background thread.
-    
-    Args:
-        callback: Function to call with result (version string or None)
-    """
+    """Check for updates in background thread (disabled for upstream)."""
+    if UPSTREAM_UPDATES_DISABLED:
+        try:
+            callback(None)
+        except Exception as e:
+            logger.debug(f"Error in disabled update check callback: {e}")
+        return
+
     def _check():
         try:
             result = check_for_updates()

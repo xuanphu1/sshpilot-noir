@@ -1198,10 +1198,19 @@ class WindowActions:
 
     def on_check_for_updates_action(self, action, param=None):
         """Handle check for updates action from menu"""
+        from .update_checker import UPSTREAM_UPDATES_DISABLED, check_for_updates_async
+
+        if UPSTREAM_UPDATES_DISABLED:
+            logger.info("Upstream update check is disabled in this custom build")
+            toast = Adw.Toast.new(
+                _("Upstream auto-updates are disabled in this custom build")
+            )
+            toast.set_timeout(3)
+            if hasattr(self, 'toast_overlay'):
+                self.toast_overlay.add_toast(toast)
+            return
+
         logger.info("Checking for updates...")
-        
-        # Import here to avoid circular imports
-        from .update_checker import check_for_updates_async
         
         def on_update_check_complete(latest_version):
             """Callback when update check completes"""

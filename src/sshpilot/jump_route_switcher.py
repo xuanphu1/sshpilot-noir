@@ -46,6 +46,7 @@ _JUMP_ROUTE_CSS = """
     border-radius: 8px;
     font-size: 12px;
     font-weight: 600;
+    border: 1px solid alpha(currentColor, 0.22);
 }
 
 .jump-route-pill.jump-route-active {

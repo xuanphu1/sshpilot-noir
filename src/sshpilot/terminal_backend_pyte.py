@@ -13,6 +13,7 @@ import importlib.util
 import logging
 import os
 import re
+import sys
 import threading
 from collections import deque
 from typing import Any, Callable, Deque, Mapping, Optional, Sequence, Tuple
@@ -826,6 +827,8 @@ class PyteTerminalView(Gtk.DrawingArea):
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
         alt = bool(state & Gdk.ModifierType.ALT_MASK)
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        meta = bool(state & Gdk.ModifierType.META_MASK)
+        super_key = bool(state & Gdk.ModifierType.SUPER_MASK)
         if shift and not ctrl and not alt and name in ("Page_Up", "Page_Down"):
             self.scroll_lines(
                 (1 if name == "Page_Up" else -1) * max(1, self.model.lines - 1)
@@ -834,6 +837,24 @@ class PyteTerminalView(Gtk.DrawingArea):
         if shift and name in ("Insert", "KP_Insert") and not ctrl:
             self.paste_clipboard_async()
             return True
+        # Handle terminal copy/paste shortcuts directly before encode_key()
+        # turns Ctrl+Shift+V into Ctrl+V (0x16) and swallows the event.
+        key_lower = name.lower()
+        if sys.platform == "darwin":
+            cmd = meta or super_key
+            if cmd and not ctrl and not alt and key_lower == "v":
+                self.paste_clipboard_async()
+                return True
+            if cmd and not ctrl and not alt and key_lower == "c" and self.has_selection():
+                self._copy_selection_to_clipboard()
+                return True
+        else:
+            if ctrl and shift and not alt and key_lower == "v":
+                self.paste_clipboard_async()
+                return True
+            if ctrl and shift and not alt and key_lower == "c":
+                self._copy_selection_to_clipboard()
+                return True
         codepoint = Gdk.keyval_to_unicode(keyval)
         text = chr(codepoint) if codepoint else ""
         if ctrl and alt and text and not ("a" <= text.lower() <= "z") and text.isprintable():
@@ -1032,19 +1053,155 @@ class PyteTerminalView(Gtk.DrawingArea):
 
     # ----------------------------------------------------------- clipboard
 
+    def _copy_selection_to_clipboard(self) -> bool:
+        text = self.selected_text()
+        if not text:
+            return False
+        try:
+            clipboard = self.get_clipboard()
+            if clipboard is not None:
+                clipboard.set(text)
+                return True
+        except Exception:
+            logger.debug("Failed to copy selection to clipboard", exc_info=True)
+        return False
+
+    @staticmethod
+    def _read_win32_clipboard_text() -> Optional[str]:
+        """Fallback native Win32 clipboard reader (CF_UNICODETEXT)."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+
+            cf_unicodetext = 13
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+            user32.OpenClipboard.restype = ctypes.c_int
+            user32.GetClipboardData.argtypes = [ctypes.c_uint]
+            user32.GetClipboardData.restype = ctypes.c_void_p
+            user32.CloseClipboard.argtypes = []
+            user32.CloseClipboard.restype = ctypes.c_int
+            kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalLock.restype = ctypes.c_void_p
+            kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalUnlock.restype = ctypes.c_int
+
+            if not user32.OpenClipboard(None):
+                return None
+            try:
+                handle = user32.GetClipboardData(cf_unicodetext)
+                if not handle:
+                    return None
+                ptr = kernel32.GlobalLock(handle)
+                if not ptr:
+                    return None
+                try:
+                    return ctypes.wstring_at(ptr)
+                finally:
+                    kernel32.GlobalUnlock(handle)
+            finally:
+                user32.CloseClipboard()
+        except Exception:
+            logger.debug("Win32 clipboard fallback failed", exc_info=True)
+            return None
+
+    def _read_clipboard_mime_fallback(self, clipboard: Any, *, primary: bool) -> None:
+        """Fallback for external apps that publish non-default text MIME types."""
+        mime_types = [
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+            "STRING",
+        ]
+
+        def _fallback_win32_or_primary() -> None:
+            if primary:
+                self.paste_clipboard_async(primary=False)
+                return
+            win_text = self._read_win32_clipboard_text()
+            if win_text:
+                self.paste_text(win_text)
+
+        read_async = getattr(clipboard, "read_async", None)
+        if not callable(read_async):
+            _fallback_win32_or_primary()
+            return
+
+        def _on_stream_ready(source, result) -> None:
+            try:
+                stream, out_mime = source.read_finish(result)
+            except Exception:
+                logger.debug("Clipboard MIME stream open failed", exc_info=True)
+                _fallback_win32_or_primary()
+                return
+            if stream is None:
+                _fallback_win32_or_primary()
+                return
+            try:
+                chunks: list[bytes] = []
+                total = 0
+                max_bytes = 4 * 1024 * 1024
+                while total < max_bytes:
+                    gbytes = stream.read_bytes(65536, None)
+                    raw = gbytes.get_data() if gbytes is not None else b""
+                    if not raw:
+                        break
+                    chunks.append(raw)
+                    total += len(raw)
+                try:
+                    stream.close(None)
+                except Exception:
+                    pass
+                payload = b"".join(chunks)
+                if not payload:
+                    _fallback_win32_or_primary()
+                    return
+                encoding = "latin-1" if out_mime == "STRING" else "utf-8"
+                text = payload.decode(encoding, errors="replace")
+                if text:
+                    self.paste_text(text)
+                else:
+                    _fallback_win32_or_primary()
+            except Exception:
+                logger.debug("Clipboard MIME stream read failed", exc_info=True)
+                _fallback_win32_or_primary()
+
+        try:
+            read_async(mime_types, GLib.PRIORITY_DEFAULT, None, _on_stream_ready)
+        except Exception:
+            logger.debug("Clipboard read_async call failed", exc_info=True)
+            _fallback_win32_or_primary()
+
     def paste_clipboard_async(self, *, primary: bool = False) -> None:
         clipboard = self.get_primary_clipboard() if primary else self.get_clipboard()
         if clipboard is None:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                clipboard = (
+                    display.get_primary_clipboard()
+                    if primary
+                    else display.get_clipboard()
+                )
+        if clipboard is None:
+            win_text = self._read_win32_clipboard_text()
+            if win_text:
+                self.paste_text(win_text)
             return
 
         def _done(source, result) -> None:
+            text: Optional[str] = None
             try:
                 text = source.read_text_finish(result)
             except GLib.Error:
-                logger.debug("Clipboard read failed", exc_info=True)
-                return
+                logger.debug("Clipboard read_text failed; trying MIME fallback", exc_info=True)
+            except Exception:
+                logger.debug("Clipboard read_text unexpected error", exc_info=True)
             if text:
                 self.paste_text(text)
+                return
+            self._read_clipboard_mime_fallback(source, primary=primary)
 
         clipboard.read_text_async(None, _done)
 
