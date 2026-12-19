@@ -16,6 +16,7 @@ Handles:
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shlex
@@ -63,14 +64,14 @@ class QuickVncRemoteResult:
         return self.status in {"STARTED", "REUSED"}
 
 
-def build_x11vnc_launch_command(
+def build_x11vnc_script(
     *,
     custom_command: str = "",
     display: str = "auto",
 ) -> str:
-    """Return a POSIX ``sh`` snippet that starts (or reuses) remote ``x11vnc``.
+    """Return the raw POSIX ``sh`` script that starts (or reuses) remote ``x11vnc``.
 
-    The snippet never leaves stdout/stderr attached to the background daemon so
+    The script never leaves stdout/stderr attached to the background daemon so
     non-interactive ``ssh`` command channels exit promptly once ``PORT=...`` is
     confirmed.
 
@@ -89,7 +90,7 @@ def build_x11vnc_launch_command(
         f"CUSTOM_CMD={shlex.quote(custom)}\n" if custom else "CUSTOM_CMD=''\n"
     )
 
-    script = (
+    return (
         f"{custom_line}"
         f"VNC_DISP_REQ={shlex.quote(safe_display)}\n"
         'UID_TAG="$(id -u 2>/dev/null || echo 0)"\n'
@@ -276,7 +277,23 @@ def build_x11vnc_launch_command(
         'echo "SSHPILOT_VNC_ERR=${ERR_LINE:-x11vnc failed to start}"\n'
         'exit 1\n'
     )
-    return f"sh -c {shlex.quote(script)}"
+
+
+def build_x11vnc_launch_command(
+    *,
+    custom_command: str = "",
+    display: str = "auto",
+) -> str:
+    """Return a single-line, quote-free remote command safe on Windows & POSIX OpenSSH.
+
+    Win32 ``CreateProcessW`` / OpenSSH ``ssh.exe`` corrupts multiline shell
+    commands containing embedded quotes and newlines; base64-encoding the POSIX
+    script into a single ASCII pipeline avoids all quoting issues across every
+    client OS and remote login shell.
+    """
+    script = build_x11vnc_script(custom_command=custom_command, display=display)
+    encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    return f"echo {encoded} | base64 -d | sh"
 
 
 def parse_x11vnc_launch_output(
@@ -482,20 +499,26 @@ def detect_local_vnc_viewer(
         return "Screen Sharing", ("open", uri)
 
     if plat == "win32":
+        import ntpath
+
         exists = path_exists_fn or os.path.isfile
+        tiger_endpoint = f"{host}::{int(port)}"
         for exe in ("vncviewer.exe", "vncviewer", "tvnviewer.exe"):
             found = which(exe)
             if found:
-                return os.path.basename(found), (found, endpoint)
+                arg = tiger_endpoint if "tigervnc" in found.lower() else endpoint
+                return ntpath.basename(found), (found, arg)
         win_candidates = (
-            r"C:\Program Files\TigerVNC\vncviewer.exe",
-            r"C:\Program Files\RealVNC\VNC Viewer\vncviewer.exe",
-            r"C:\Program Files\TightVNC\tvnviewer.exe",
-            r"C:\Program Files (x86)\TightVNC\tvnviewer.exe",
+            (r"C:\Program Files\TigerVNC\vncviewer.exe", tiger_endpoint),
+            (r"C:\Program Files (x86)\TigerVNC\vncviewer.exe", tiger_endpoint),
+            (r"C:\Program Files\RealVNC\VNC Viewer\vncviewer.exe", endpoint),
+            (r"C:\Program Files (x86)\RealVNC\VNC Viewer\vncviewer.exe", endpoint),
+            (r"C:\Program Files\TightVNC\tvnviewer.exe", endpoint),
+            (r"C:\Program Files (x86)\TightVNC\tvnviewer.exe", endpoint),
         )
-        for cand in win_candidates:
+        for cand, arg in win_candidates:
             if exists(cand):
-                return os.path.basename(cand), (cand, endpoint)
+                return ntpath.basename(cand), (cand, arg)
         return None
 
     # Linux / POSIX

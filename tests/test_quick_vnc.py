@@ -31,6 +31,7 @@ from sshpilot.api.models.operations import (
 from sshpilot.core.forwards.runtime_rules import RuntimeForwardStatus
 from sshpilot.core.vnc.quick_vnc import (
     build_x11vnc_launch_command,
+    build_x11vnc_script,
     detect_local_vnc_viewer,
     parse_x11vnc_launch_output,
     pick_available_local_port,
@@ -96,10 +97,15 @@ def test_remote_sh_script_prefers_vnc32_and_reuses_running_instance(tmp_path: Pa
 
     env = dict(os.environ)
     env["HOME"] = str(fake_home)
-    # Isolate UID pidfile/logfile by running in a temp script with unique UID_TAG
-    cmd = build_x11vnc_launch_command(display=":0").replace(
+    # Verify the transport command is single-line and quote-free for Windows ssh.exe
+    wire_cmd = build_x11vnc_launch_command(display=":0")
+    assert "\n" not in wire_cmd and "'" not in wire_cmd and '"' not in wire_cmd
+    # Isolate UID pidfile/logfile by running the script with unique UID_TAG
+    script = build_x11vnc_script(display=":0").replace(
         "id -u 2>/dev/null || echo 0", f"echo quickvnc_test_{os.getpid()}"
     )
+    import base64
+    cmd = f"echo {base64.b64encode(script.encode('utf-8')).decode('ascii')} | base64 -d | sh"
 
     spawned_pid: Optional[int] = None
     try:
@@ -185,9 +191,11 @@ def test_remote_sh_script_auto_picks_display_1_for_system_x11vnc_and_display_0_f
     env["HOME"] = str(fake_home)
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
     tag = f"quickvnc_disp_{os.getpid()}"
-    cmd = build_x11vnc_launch_command(display="auto").replace(
+    script = build_x11vnc_script(display="auto").replace(
         "id -u 2>/dev/null || echo 0", f"echo {tag}"
     )
+    import base64
+    cmd = f"echo {base64.b64encode(script.encode('utf-8')).decode('ascii')} | base64 -d | sh"
 
     spawned_pid: Optional[int] = None
     try:
@@ -285,6 +293,19 @@ def test_resolve_jump_fallback_and_viewer_detection() -> None:
     assert detected == (
         "vncviewer",
         ("/usr/bin/flatpak-spawn", "--host", "/usr/bin/vncviewer", "127.0.0.1::5900"),
+    )
+
+    # Windows detects installed TigerVNC even when not on PATH and uses ::port
+    win_detected = detect_local_vnc_viewer(
+        "127.0.0.1",
+        5901,
+        platform="win32",
+        which_fn=lambda _name: None,
+        path_exists_fn=lambda p: p == r"C:\Program Files\TigerVNC\vncviewer.exe",
+    )
+    assert win_detected == (
+        "vncviewer.exe",
+        (r"C:\Program Files\TigerVNC\vncviewer.exe", "127.0.0.1::5901"),
     )
 
     # Pick available local port skips reserved ports
