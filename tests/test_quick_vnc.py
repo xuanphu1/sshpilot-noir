@@ -77,13 +77,17 @@ def test_parse_x11vnc_launch_output_variants() -> None:
 def test_remote_sh_script_prefers_vnc32_and_reuses_running_instance(tmp_path: Path) -> None:
     fake_home = tmp_path / "home_ssr"
     vnc32_dir = fake_home / "vnc32"
-    vnc32_dir.mkdir(parents=True)
+    vnc32_lib = vnc32_dir / "lib"
+    vnc32_lib.mkdir(parents=True)
+    (vnc32_lib / "libvncserver.so.0").write_bytes(b"")
     pid_record = tmp_path / "spawned.pid"
+    ld_record = tmp_path / "spawned.ld"
 
     fake_x11vnc = vnc32_dir / "x11vnc"
     fake_x11vnc.write_text(
         "#!/bin/sh\n"
         f"echo $$ > {pid_record}\n"
+        f'printf "%s" "$LD_LIBRARY_PATH" > {ld_record}\n'
         'echo "PORT=5900"\n'
         "sleep 15\n",
         encoding="utf-8",
@@ -112,6 +116,9 @@ def test_remote_sh_script_prefers_vnc32_and_reuses_running_instance(tmp_path: Pa
         assert res1.status == "STARTED"
         assert res1.remote_port == 5900
         assert res1.binary.endswith("vnc32/x11vnc")
+        exported_ld = ld_record.read_text(encoding="utf-8")
+        assert str(vnc32_dir) in exported_ld
+        assert str(vnc32_lib) in exported_ld
         if pid_record.is_file():
             spawned_pid = int(pid_record.read_text(encoding="utf-8").strip())
 
