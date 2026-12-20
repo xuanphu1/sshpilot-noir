@@ -101,9 +101,14 @@ def test_remote_sh_script_prefers_vnc32_and_reuses_running_instance(tmp_path: Pa
     wire_cmd = build_x11vnc_launch_command(display=":0")
     assert "\n" not in wire_cmd and "'" not in wire_cmd and '"' not in wire_cmd
     # Isolate UID pidfile/logfile by running the script with unique UID_TAG
-    script = build_x11vnc_script(display=":0").replace(
+    script = build_x11vnc_script(
+        display=":0",
+        desktop_name="hl-t43-vrsVQ1 (ssr@192.168.100.68)",
+    ).replace(
         "id -u 2>/dev/null || echo 0", f"echo quickvnc_test_{os.getpid()}"
     )
+    assert "-desktop" in script
+    assert "hl-t43-vrsVQ1 (ssr@192.168.100.68)" in script
     import base64
     cmd = f"echo {base64.b64encode(script.encode('utf-8')).decode('ascii')} | base64 -d | sh"
 
@@ -147,7 +152,7 @@ def test_remote_sh_script_prefers_vnc32_and_reuses_running_instance(tmp_path: Pa
                 os.kill(spawned_pid, 15)
             except OSError:
                 pass
-        for suffix in (".pid", ".log"):
+        for suffix in (".pid", ".log", ".name"):
             try:
                 Path(f"/tmp/sshpilot-x11vnc-quickvnc_test_{os.getpid()}{suffix}").unlink(
                     missing_ok=True

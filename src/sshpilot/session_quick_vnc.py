@@ -476,11 +476,22 @@ class SessionQuickVncController:
         except Exception:
             return False
 
+    def _build_vnc_desktop_title(self, conn_id: ConnectionId) -> str:
+        """Build a descriptive VNC window title identifying the SSH session."""
+        label = (self.session_label or str(conn_id) or "").strip()
+        user = str(getattr(self.connection, "username", "") or "").strip()
+        hostname = str(getattr(self.connection, "hostname", "") or "").strip()
+        endpoint = f"{user}@{hostname}" if (user and hostname) else (hostname or user)
+        if label and endpoint and endpoint.lower() != label.lower():
+            return f"{label} ({endpoint})"
+        return label or endpoint
+
     def _start_remote_x11vnc(
         self, client, conn_id: ConnectionId
     ) -> QuickVncRemoteResult:
         custom_cmd = self._get_setting("vnc.remote_command", "")
         display = self._get_setting("vnc.display", "auto") or "auto"
+        desktop_title = self._build_vnc_desktop_title(conn_id)
         policy = BroadcastExecutionPolicy(
             concurrency_limit=1,
             timeout_seconds=_REMOTE_CMD_TIMEOUT_SECONDS,
@@ -493,6 +504,7 @@ class SessionQuickVncController:
             script = build_x11vnc_script(
                 custom_command=custom_cmd,
                 display=display,
+                desktop_name=desktop_title,
             )
             request = BroadcastCommandRequest((conn_id,), "sh -s", policy)
             summary = client.start_broadcast_command(request, input=script)
@@ -500,6 +512,7 @@ class SessionQuickVncController:
             remote_cmd = build_x11vnc_launch_command(
                 custom_command=custom_cmd,
                 display=display,
+                desktop_name=desktop_title,
             )
             request = BroadcastCommandRequest((conn_id,), remote_cmd, policy)
             summary = client.start_broadcast_command(request)

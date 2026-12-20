@@ -64,10 +64,18 @@ class QuickVncRemoteResult:
         return self.status in {"STARTED", "REUSED"}
 
 
+def _sanitize_vnc_desktop_name(name: str) -> str:
+    """Sanitize a VNC RFB desktop title passed to ``x11vnc -desktop``."""
+    cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(name or "")).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned[:80]
+
+
 def build_x11vnc_script(
     *,
     custom_command: str = "",
     display: str = "auto",
+    desktop_name: str = "",
 ) -> str:
     """Return the raw POSIX ``sh`` script that starts (or reuses) remote ``x11vnc``.
 
@@ -85,6 +93,8 @@ def build_x11vnc_script(
     if safe_display != "auto" and not re.fullmatch(r"[A-Za-z0-9_.:-]+", safe_display):
         safe_display = "auto"
 
+    safe_desktop = _sanitize_vnc_desktop_name(desktop_name)
+
     custom = (custom_command or "").strip()
     custom_line = (
         f"CUSTOM_CMD={shlex.quote(custom)}\n" if custom else "CUSTOM_CMD=''\n"
@@ -93,9 +103,11 @@ def build_x11vnc_script(
     return (
         f"{custom_line}"
         f"VNC_DISP_REQ={shlex.quote(safe_display)}\n"
+        f"VNC_DESKTOP={shlex.quote(safe_desktop)}\n"
         'UID_TAG="$(id -u 2>/dev/null || echo 0)"\n'
         'PIDFILE="/tmp/sshpilot-x11vnc-${UID_TAG}.pid"\n'
         'LOGFILE="/tmp/sshpilot-x11vnc-${UID_TAG}.log"\n'
+        'NAMEFILE="/tmp/sshpilot-x11vnc-${UID_TAG}.name"\n'
         '\n'
         'extract_port() {\n'
         '  sed -n \'s/^PORT=\\([0-9][0-9]*\\).*/\\1/p\' "$1" 2>/dev/null | tail -n 1\n'
@@ -112,11 +124,16 @@ def build_x11vnc_script(
         '  OLD_PID="$(cat "$PIDFILE" 2>/dev/null | tr -dc "0-9")"\n'
         '  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then\n'
         '    OLD_PORT="$(extract_port "$LOGFILE")"\n'
-        '    if [ -n "$OLD_PORT" ]; then\n'
+        '    OLD_NAME="$(cat "$NAMEFILE" 2>/dev/null || true)"\n'
+        '    if [ -n "$OLD_PORT" ] && { [ -z "$VNC_DESKTOP" ] || [ "$OLD_NAME" = "$VNC_DESKTOP" ]; }; then\n'
         '      echo "SSHPILOT_VNC_STATUS=REUSED"\n'
         '      echo "SSHPILOT_VNC_PORT=$OLD_PORT"\n'
         '      echo "SSHPILOT_VNC_PID=$OLD_PID"\n'
         '      exit 0\n'
+        '    fi\n'
+        '    if [ -n "$VNC_DESKTOP" ] && [ "$OLD_NAME" != "$VNC_DESKTOP" ]; then\n'
+        '      kill "$OLD_PID" 2>/dev/null || true\n'
+        '      (sleep 0.2 2>/dev/null || sleep 1)\n'
         '    fi\n'
         '  fi\n'
         'fi\n'
@@ -162,6 +179,9 @@ def build_x11vnc_script(
         '    set -- -display "$DISP_ARG" -auth "$AUTH_ARG" -forever -shared -nopw\n'
         '  else\n'
         '    set -- -display "$DISP_ARG" -forever -shared -nopw\n'
+        '  fi\n'
+        '  if [ -n "$VNC_DESKTOP" ]; then\n'
+        '    set -- "$@" -desktop "$VNC_DESKTOP"\n'
         '  fi\n'
         '  if [ -n "$VNC_DIR" ]; then\n'
         '    (\n'
@@ -266,6 +286,7 @@ def build_x11vnc_script(
         'fi\n'
         'if [ -n "$FOUND_PORT" ]; then\n'
         '  VPID="$(cat "$PIDFILE" 2>/dev/null | tr -dc "0-9")"\n'
+        '  printf "%s" "$VNC_DESKTOP" > "$NAMEFILE" 2>/dev/null || true\n'
         '  echo "SSHPILOT_VNC_STATUS=STARTED"\n'
         '  echo "SSHPILOT_VNC_PORT=$FOUND_PORT"\n'
         '  echo "SSHPILOT_VNC_PID=$VPID"\n'
@@ -283,6 +304,7 @@ def build_x11vnc_launch_command(
     *,
     custom_command: str = "",
     display: str = "auto",
+    desktop_name: str = "",
 ) -> str:
     """Return a single-line, quote-free remote command safe on Windows & POSIX OpenSSH.
 
@@ -291,7 +313,11 @@ def build_x11vnc_launch_command(
     script into a single ASCII pipeline avoids all quoting issues across every
     client OS and remote login shell.
     """
-    script = build_x11vnc_script(custom_command=custom_command, display=display)
+    script = build_x11vnc_script(
+        custom_command=custom_command,
+        display=display,
+        desktop_name=desktop_name,
+    )
     encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
     return f"echo {encoded} | base64 -d | sh"
 
