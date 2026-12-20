@@ -294,3 +294,41 @@ def test_jump_route_runtime_dir_uses_xdg_on_posix(
     fallback = get_jump_route_runtime_dir()
     assert fallback == xdg_state / "sshpilot" / "jump-route"
     assert "AppData" not in str(fallback)
+
+
+def test_windows_proxycommand_ssh_w_is_redirected_in_overlay(tmp_path: Path) -> None:
+    from sshpilot.core.ssh.jump_route import extract_ssh_w_proxy_target
+
+    assert (
+        extract_ssh_w_proxy_target(
+            "C:/Windows/System32/OpenSSH/ssh.exe -W %h:%p vq-50"
+        )
+        == "vq-50"
+    )
+    assert extract_ssh_w_proxy_target("ssh -W [%h]:%p vq-50") == "vq-50"
+    assert extract_ssh_w_proxy_target("none") == ""
+
+    base_cfg = _write_fixture_ssh_config(tmp_path)
+    effective_map = {
+        "t29-10": {
+            "hostname": "86.81.213.10",
+            "user": "vq2",
+            "proxycommand": "C:/Windows/System32/OpenSSH/ssh.exe -W %h:%p vq-50",
+        },
+        "qcvq1m": {
+            "hostname": "86.38.200.50",
+            "user": "vb1m",
+            "port": "31999",
+            "proxyjump": "vht",
+        },
+    }
+    runtime = JumpRouteRuntime(
+        runtime_dir=tmp_path / "run",
+        effective_loader=lambda alias, config_file=None: effective_map.get(alias, {}),
+    )
+    backup_cfg = JumpRouteConfig(mode=JumpRouteMode.BACKUP, primary="vq-50", backup="qcvq1m")
+    res = runtime.resolve_overlay_for_launch("t29-10", backup_cfg, base_config_path=str(base_cfg))
+    assert res is not None
+    overlay_text = Path(res.overlay_path).read_text(encoding="utf-8")
+    assert "Host t29-10\n    ProxyJump qcvq1m\n    ProxyCommand none" in overlay_text
+    assert "Host vq-50\n    HostName 86.38.200.50" in overlay_text

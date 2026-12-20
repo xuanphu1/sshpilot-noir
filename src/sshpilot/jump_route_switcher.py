@@ -280,11 +280,13 @@ class JumpRouteSwitcherButton(Gtk.MenuButton):
         hosts_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
         self._primary_entry, self._primary_dot, self._primary_status = (
-            self._build_gateway_row(_("Primary Jump Host"), "vq-50")
+            self._build_gateway_row(_("Primary Jump Host"), _("e.g. vq-50"))
         )
         self._backup_entry, self._backup_dot, self._backup_status = (
-            self._build_gateway_row(_("Backup Jump Host"), "qcvq1m")
+            self._build_gateway_row(_("Backup Jump Host"), _("e.g. qcvq1m"))
         )
+        self._primary_entry.connect("changed", self._on_entries_changed)
+        self._backup_entry.connect("changed", self._on_entries_changed)
         hosts_box.append(self._primary_entry._row_box)
         hosts_box.append(self._backup_entry._row_box)
         root.append(hosts_box)
@@ -476,33 +478,60 @@ class JumpRouteSwitcherButton(Gtk.MenuButton):
     def _on_popover_shown(self, _popover) -> None:
         self._route_config = self._load_config()
         self._sync_popover_from_config()
+        # On a fresh install where no route has been saved yet, pre-fill
+        # known gateway pairs if both exist in ~/.ssh/config so the user can
+        # toggle immediately without typing.
+        if not self._route_config.primary and not self._route_config.backup:
+            aliases_by_lower = {a.lower(): a for a in self._collect_ssh_host_aliases()}
+            if "vq-50" in aliases_by_lower and "qcvq1m" in aliases_by_lower:
+                self._syncing = True
+                try:
+                    self._primary_entry.set_text(aliases_by_lower["vq-50"])
+                    self._backup_entry.set_text(aliases_by_lower["qcvq1m"])
+                finally:
+                    self._syncing = False
+                self._update_entry_dependent_ui()
 
-    def _sync_popover_from_config(self) -> None:
+    def _on_entries_changed(self, _entry) -> None:
+        if self._syncing:
+            return
+        self._error_label.set_visible(False)
+        self._update_entry_dependent_ui()
+
+    def _update_entry_dependent_ui(self) -> None:
+        p_raw = self._primary_entry.get_text().strip()
+        b_raw = self._backup_entry.get_text().strip()
+        p_label = p_raw or _("Primary")
+        b_label = b_raw or _("Backup")
+        self._mode_buttons[JumpRouteMode.AUTO].set_label(
+            _("Auto Failover ({primary} → {backup})").format(
+                primary=p_label, backup=b_label
+            )
+        )
+        self._mode_buttons[JumpRouteMode.PRIMARY].set_label(
+            _("Force Primary ({primary})").format(primary=p_label)
+        )
+        self._mode_buttons[JumpRouteMode.BACKUP].set_label(
+            _("Force Backup ({backup})").format(backup=b_label)
+        )
+        can_swap = bool(p_raw and b_raw and p_raw.lower() != b_raw.lower())
+        self._swap_btn.set_sensitive(can_swap)
+
+    def _sync_popover_from_config(self, *, preserve_error: bool = False) -> None:
         self._syncing = True
         try:
             cfg = self._route_config
-            if self._primary_entry.get_text().strip() != cfg.primary:
-                self._primary_entry.set_text(cfg.primary)
-            if self._backup_entry.get_text().strip() != cfg.backup:
-                self._backup_entry.set_text(cfg.backup)
-            p_label = cfg.primary or _("Primary")
-            b_label = cfg.backup or _("Backup")
-            self._mode_buttons[JumpRouteMode.AUTO].set_label(
-                _("Auto Failover ({primary} → {backup})").format(
-                    primary=p_label, backup=b_label
-                )
-            )
-            self._mode_buttons[JumpRouteMode.PRIMARY].set_label(
-                _("Force Primary ({primary})").format(primary=p_label)
-            )
-            self._mode_buttons[JumpRouteMode.BACKUP].set_label(
-                _("Force Backup ({backup})").format(backup=b_label)
-            )
+            if not preserve_error:
+                if self._primary_entry.get_text().strip() != cfg.primary:
+                    self._primary_entry.set_text(cfg.primary)
+                if self._backup_entry.get_text().strip() != cfg.backup:
+                    self._backup_entry.set_text(cfg.backup)
+            self._update_entry_dependent_ui()
             btn = self._mode_buttons.get(cfg.mode)
             if btn is not None:
                 btn.set_active(True)
-            self._swap_btn.set_sensitive(cfg.is_configured)
-            self._error_label.set_visible(False)
+            if not preserve_error:
+                self._error_label.set_visible(False)
         finally:
             self._syncing = False
 
@@ -559,6 +588,17 @@ class JumpRouteSwitcherButton(Gtk.MenuButton):
                 )
                 self._error_label.set_visible(True)
                 return False
+            known = {a.lower() for a in self._collect_ssh_host_aliases()}
+            if known:
+                missing = [h for h in (primary, backup) if h.lower() not in known]
+                if missing:
+                    self._error_label.set_text(
+                        _("Host not found in SSH config: {hosts}").format(
+                            hosts=", ".join(missing)
+                        )
+                    )
+                    self._error_label.set_visible(True)
+                    return False
 
         self._error_label.set_visible(False)
         new_cfg = JumpRouteConfig(
@@ -588,11 +628,16 @@ class JumpRouteSwitcherButton(Gtk.MenuButton):
         if self._syncing or not button.get_active():
             return
         if not self._apply_from_ui(mode, close_popover=False):
-            # Revert radio selection if entries were incomplete.
-            self._sync_popover_from_config()
+            # Revert radio selection while keeping the validation error visible.
+            self._sync_popover_from_config(preserve_error=True)
 
     def _on_apply_clicked(self, _btn) -> None:
         mode = self._selected_mode()
+        primary, backup, _err = self._read_entries()
+        # If the user typed both gateways and clicked Apply while Off was still
+        # selected, activate Auto Failover so Apply does what they expect.
+        if mode is JumpRouteMode.OFF and primary and backup and self._route_config.mode is JumpRouteMode.OFF:
+            mode = JumpRouteMode.AUTO
         self._apply_from_ui(mode, close_popover=True)
 
     def _on_quick_swap_clicked(self, _btn) -> None:

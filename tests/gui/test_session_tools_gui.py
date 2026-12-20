@@ -605,8 +605,18 @@ def test_jump_route_switcher_button_modes_and_quick_swap():
     )
     assert btn._button_label.get_text() == "Route"
 
-    btn._primary_entry.set_text("vq-50")
-    btn._backup_entry.set_text("qcvq1m")
+    # Clicking Force Backup while entries are empty must keep the error visible
+    # (not silently erase it while reverting the radio button).
+    btn._mode_buttons[JumpRouteMode.BACKUP].set_active(True)
+    assert btn._error_label.get_visible() is True
+    assert btn._mode_buttons[JumpRouteMode.OFF].get_active() is True
+
+    # Showing popover auto-prefills vq-50 / qcvq1m when both exist in SSH config.
+    btn._on_popover_shown(None)
+    assert btn._primary_entry.get_text() == "vq-50"
+    assert btn._backup_entry.get_text() == "qcvq1m"
+    assert btn._swap_btn.get_sensitive() is True
+
     btn._mode_buttons[JumpRouteMode.AUTO].set_active(True)
     assert store[JUMP_ROUTE_SETTING_KEY]["mode"] == "auto"
     assert store[JUMP_ROUTE_SETTING_KEY]["primary"] == "vq-50"

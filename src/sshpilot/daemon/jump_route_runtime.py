@@ -27,6 +27,7 @@ from ..core.ssh.jump_route import (
     JumpProbeResult,
     JumpRouteConfig,
     JumpRouteMode,
+    extract_ssh_w_proxy_target,
     parse_ssh_probe_outcome,
     render_jump_route_overlay,
 )
@@ -347,11 +348,14 @@ class JumpRouteRuntime:
         overridden_alias: str,
         chosen_alias: str,
         content: str,
+        *,
+        scope_key: str = "",
     ) -> str:
         self._ensure_runtime_dir()
-        digest = hashlib.sha256(
-            f"{overridden_alias.lower()}->{chosen_alias.lower()}".encode("utf-8")
-        ).hexdigest()[:12]
+        raw_key = f"{overridden_alias.lower()}->{chosen_alias.lower()}"
+        if scope_key:
+            raw_key = f"{raw_key}|{scope_key.lower()}"
+        digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
         overlay_path = self._runtime_dir / f"jump-route-{digest}.conf"
         tmp_path = self._runtime_dir / f".jump-route-{digest}.{os.getpid()}.tmp"
         tmp_path.write_text(content, encoding="utf-8")
@@ -467,14 +471,40 @@ class JumpRouteRuntime:
             )
             return None
 
+        # Also detect Windows-style `ProxyCommand ssh.exe -W %h:%p <overridden_alias>`
+        # on the target host (which does not propagate `-F <overlay>` to the
+        # child ssh.exe) and promote it to `ProxyJump <chosen_alias>` inside the
+        # runtime overlay so route switching works without editing ~/.ssh/config.
+        target_proxy_overrides: Dict[str, str] = {}
+        target_alias = str(connection_id or "").strip()
+        if target_alias:
+            try:
+                target_eff = (
+                    self._effective_loader(target_alias, config_file=resolved_base or None)
+                    or {}
+                )
+                pc_jump = extract_ssh_w_proxy_target(target_eff.get("proxycommand"))
+                if pc_jump and pc_jump.lower() == overridden_alias.lower():
+                    target_proxy_overrides[target_alias] = chosen_alias
+            except Exception:
+                logger.debug(
+                    "Could not inspect ProxyCommand for %s", target_alias, exc_info=True
+                )
+
         content = render_jump_route_overlay(
             overridden_alias,
             chosen_alias,
             chosen_effective,
             resolved_base,
             control_path=self._route_control_path(chosen_alias),
+            target_proxy_overrides=target_proxy_overrides or None,
         )
-        overlay_path = self._write_overlay_file(overridden_alias, chosen_alias, content)
+        overlay_path = self._write_overlay_file(
+            overridden_alias,
+            chosen_alias,
+            content,
+            scope_key=target_alias if target_proxy_overrides else "",
+        )
         return JumpRouteResolution(
             overlay_path=overlay_path,
             overridden_alias=overridden_alias,
