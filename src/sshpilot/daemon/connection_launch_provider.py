@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import subprocess
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -30,6 +31,41 @@ logger = logging.getLogger(__name__)
 
 # Distinct hosts one launch may reach through ProxyJump, nested hops included.
 _MAX_JUMP_HOSTS = 16
+
+_SESSION_TYPE_SUPPORT_CACHE: Dict[str, bool] = {}
+
+
+def _ssh_supports_session_type(ssh_binary: Optional[str] = None) -> bool:
+    """Return True when the local OpenSSH client supports ``SessionType`` (8.7+).
+
+    Windows 10/11 ships OpenSSH 8.1/8.6 by default, which rejects
+    ``-o SessionType=default`` with ``Bad configuration option: sessiontype``.
+    """
+    exe = ssh_binary or shutil.which("ssh") or "ssh"
+    cached = _SESSION_TYPE_SUPPORT_CACHE.get(exe)
+    if cached is not None:
+        return cached
+    supported = True
+    try:
+        kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 3.0,
+            "check": False,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            [exe, "-F", os.devnull, "-G", "-o", "SessionType=default", "localhost"],
+            **kwargs,
+        )
+        stderr = (proc.stderr or "").lower()
+        if proc.returncode != 0 and "bad configuration option" in stderr:
+            supported = False
+    except Exception:
+        supported = True
+    _SESSION_TYPE_SUPPORT_CACHE[exe] = supported
+    return supported
 
 # Finder/Dock launches often inherit C/ASCII locales. Prefer a native UTF-8
 # locale that is present on the host: macOS ships en_US.UTF-8; Linux CI and
@@ -1156,11 +1192,14 @@ class DaemonConnectionLaunchProvider:
                 "Remote commands require an SSH connection",
                 connection_id=connection_id,
             )
+        extra_args = ["-T"]
+        if _ssh_supports_session_type():
+            extra_args.extend(["-o", "SessionType=default"])
         return self._prepare_ssh_launch(
             connection,
             interaction_policy=interaction_policy,
             command_type="ssh",
-            extra_args=["-T", "-o", "SessionType=default"],
+            extra_args=extra_args,
             remote_command=remote_command,
             require_master=require_master,
         )

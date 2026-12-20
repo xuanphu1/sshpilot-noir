@@ -356,6 +356,26 @@ def test_remote_command_overrides_authored_session_type_none(provider):
     assert tokens[-1] == "uptime"
 
 
+def test_remote_command_skips_session_type_on_older_openssh(provider, monkeypatch):
+    """Older Windows OpenSSH (8.1/8.6) rejects ``-o SessionType=default``."""
+    from sshpilot.daemon import connection_launch_provider as clp
+
+    prov, records = provider
+    records["t29"] = _record(
+        data={
+            "__authored_directives": ["hostname", "user"],
+            "hostname": "86.81.213.10",
+            "username": "vq2",
+        }
+    )
+    monkeypatch.setattr(clp, "_ssh_supports_session_type", lambda _bin=None: False)
+    command, _environment = prov.prepare_remote_command_launch("t29", "sh -s")
+    tokens = [str(token) for token in command]
+    assert "-T" in tokens
+    assert "SessionType=default" not in tokens
+    assert tokens[-1] == "sh -s"
+
+
 def test_terminal_forwarding_only_disables_preference_multiplex(provider):
     """SessionType none terminal launches must not inherit ControlMaster=auto.
 
