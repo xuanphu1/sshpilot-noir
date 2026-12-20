@@ -17,6 +17,7 @@ Automates the full VNC workflow in a single toolbar click without modifying
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import shlex
@@ -33,7 +34,7 @@ from .api.models.broadcast import (
     BroadcastExecutionPolicy,
     HostCommandState,
 )
-from .api.models.common import ConnectionId
+from .api.models.common import ConnectionId, SessionId
 from .api.models.interactions import ExecutionInteractionMode
 from .core.forwards.runtime_rules import (
     DEFAULT_LOCAL_BIND_HOST,
@@ -46,6 +47,7 @@ from .core.vnc.quick_vnc import (
     DEFAULT_VNC_PORT_START,
     QuickVncRemoteResult,
     build_x11vnc_launch_command,
+    build_x11vnc_script,
     detect_local_vnc_viewer,
     host_which_via_flatpak,
     parse_x11vnc_launch_output,
@@ -58,8 +60,8 @@ from .platform.detect import is_flatpak
 
 logger = logging.getLogger(__name__)
 
-_REMOTE_CMD_TIMEOUT_SECONDS = 25.0
-_FORWARD_READY_TIMEOUT_SECONDS = 15.0
+_REMOTE_CMD_TIMEOUT_SECONDS = 60.0
+_FORWARD_READY_TIMEOUT_SECONDS = 45.0
 
 
 def _default_main_runner(fn: Callable[[], object]) -> object:
@@ -126,6 +128,7 @@ class SessionQuickVncController:
         client_provider: Callable[[], object],
         forward_manager_provider: Callable[[], object],
         config_provider: Optional[Callable[[], object]] = None,
+        window_provider: Optional[Callable[[], object]] = None,
         on_toast: Optional[Callable[[str], None]] = None,
         on_state_changed: Optional[Callable[[bool, bool], None]] = None,
         on_open_forward_panel: Optional[Callable[[], None]] = None,
@@ -141,6 +144,7 @@ class SessionQuickVncController:
         self._client_provider = client_provider
         self._forward_manager_provider = forward_manager_provider
         self._config_provider = config_provider
+        self._window_provider = window_provider
         self._on_toast = on_toast
         self._on_state_changed = on_state_changed
         self._on_open_forward_panel = on_open_forward_panel
@@ -431,41 +435,95 @@ class SessionQuickVncController:
             return rule
         return None
 
+    def _bind_operation_interactions(self, client, op_id) -> Optional[object]:
+        """Attach DaemonInteractionDialogs so Windows/no-ControlMaster auth prompts show."""
+        if not callable(self._window_provider):
+            return None
+
+        def _attach():
+            try:
+                win = self._window_provider()
+                bridge = getattr(win, "client_bridge", None) if win is not None else None
+                if win is None or bridge is None:
+                    return None
+                from .daemon_interaction_dialogs import DaemonInteractionDialogs
+
+                dialogs = DaemonInteractionDialogs(client, bridge, win)
+                dialogs.set_session(SessionId(str(op_id)))
+                return dialogs
+            except Exception:
+                logger.debug("Quick VNC interaction presenter unavailable", exc_info=True)
+                return None
+
+        return self._main_runner(_attach)
+
+    def _close_operation_interactions(self, dialogs: Optional[object]) -> None:
+        if dialogs is None:
+            return
+        self._post_main(lambda: getattr(dialogs, "close", lambda: None)())
+
+    @staticmethod
+    def _client_supports_broadcast_input(client) -> bool:
+        fn = getattr(client, "start_broadcast_command", None)
+        if not callable(fn):
+            return False
+        try:
+            sig = inspect.signature(fn)
+            return "input" in sig.parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        except Exception:
+            return False
+
     def _start_remote_x11vnc(
         self, client, conn_id: ConnectionId
     ) -> QuickVncRemoteResult:
         custom_cmd = self._get_setting("vnc.remote_command", "")
         display = self._get_setting("vnc.display", "auto") or "auto"
-        remote_cmd = build_x11vnc_launch_command(
-            custom_command=custom_cmd,
-            display=display,
+        policy = BroadcastExecutionPolicy(
+            concurrency_limit=1,
+            timeout_seconds=_REMOTE_CMD_TIMEOUT_SECONDS,
+            interaction_mode=ExecutionInteractionMode.INTERACTIVE,
         )
-        request = BroadcastCommandRequest(
-            (conn_id,),
-            remote_cmd,
-            BroadcastExecutionPolicy(
-                concurrency_limit=1,
-                timeout_seconds=_REMOTE_CMD_TIMEOUT_SECONDS,
-                interaction_mode=ExecutionInteractionMode.INTERACTIVE,
-            ),
-        )
-        summary = client.start_broadcast_command(request)
+        # Prefer passing the POSIX script over stdin (`sh -s`) so argv stays 5
+        # characters long and avoids Win32 CreateProcessW command-line limits
+        # and quoting issues on Windows OpenSSH.
+        if self._client_supports_broadcast_input(client):
+            script = build_x11vnc_script(
+                custom_command=custom_cmd,
+                display=display,
+            )
+            request = BroadcastCommandRequest((conn_id,), "sh -s", policy)
+            summary = client.start_broadcast_command(request, input=script)
+        else:
+            remote_cmd = build_x11vnc_launch_command(
+                custom_command=custom_cmd,
+                display=display,
+            )
+            request = BroadcastCommandRequest((conn_id,), remote_cmd, policy)
+            summary = client.start_broadcast_command(request)
+
         op_id = summary.operation.operation_id
+        interaction_dialogs = self._bind_operation_interactions(client, op_id)
         deadline = time.monotonic() + _REMOTE_CMD_TIMEOUT_SECONDS + 5.0
         terminal_states = {"succeeded", "failed", "cancelled"}
-        while summary.operation.state.value not in terminal_states:
-            if time.monotonic() >= deadline or self._disposed:
-                try:
-                    client.cancel_broadcast_command(op_id)
-                except Exception:
-                    pass
-                return QuickVncRemoteResult(
-                    ok=False,
-                    status="ERROR",
-                    error="Timed out waiting for remote x11vnc to start.",
-                )
-            time.sleep(0.15)
-            summary = client.get_broadcast_command(op_id)
+        try:
+            while summary.operation.state.value not in terminal_states:
+                if time.monotonic() >= deadline or self._disposed:
+                    try:
+                        client.cancel_broadcast_command(op_id)
+                    except Exception:
+                        pass
+                    return QuickVncRemoteResult(
+                        ok=False,
+                        status="ERROR",
+                        error="Timed out waiting for remote x11vnc to start.",
+                    )
+                time.sleep(0.15)
+                summary = client.get_broadcast_command(op_id)
+        finally:
+            self._close_operation_interactions(interaction_dialogs)
 
         if not summary.targets:
             return QuickVncRemoteResult(
@@ -474,17 +532,36 @@ class SessionQuickVncController:
                 error="No remote command result returned.",
             )
         target = summary.targets[0]
-        if target.state is HostCommandState.FAILED and target.failure is not None and not target.stdout:
+        if target.state is HostCommandState.FAILED and not (target.stdout or "").strip() and not (target.stderr or "").strip():
+            logger.warning(
+                "Quick VNC remote command failed on %s rc=%s failure=%r",
+                conn_id,
+                target.exit_code,
+                getattr(target.failure, "message", None),
+            )
             return QuickVncRemoteResult(
                 ok=False,
                 status="ERROR",
-                error=target.failure.message or "Remote x11vnc execution failed.",
+                error=(
+                    target.failure.message
+                    if target.failure is not None and target.failure.message
+                    else f"Remote x11vnc execution failed (exit code {target.exit_code})."
+                ),
             )
-        return parse_x11vnc_launch_output(
+        parsed = parse_x11vnc_launch_output(
             target.stdout,
             target.stderr,
             target.exit_code,
         )
+        if not parsed.ok:
+            logger.warning(
+                "Quick VNC remote x11vnc failed on %s rc=%s stdout=%r stderr=%r",
+                conn_id,
+                target.exit_code,
+                (target.stdout or "")[:300],
+                (target.stderr or "")[:300],
+            )
+        return parsed
 
     def _resolve_jump_fallback(
         self, client, conn_id: ConnectionId

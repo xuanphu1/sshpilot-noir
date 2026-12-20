@@ -348,14 +348,30 @@ class _FakeForwardController:
 
 
 class _FakeDaemonClient:
-    def __init__(self, *, stdout: str, proxy_jump=(), hostname="192.168.100.68") -> None:
+    def __init__(
+        self,
+        *,
+        stdout: str,
+        stderr: str = "",
+        exit_code: int = 0,
+        state: HostCommandState = HostCommandState.SUCCEEDED,
+        proxy_jump=(),
+        hostname="192.168.100.68",
+    ) -> None:
         self._stdout = stdout
+        self._stderr = stderr
+        self._exit_code = exit_code
+        self._state = state
         self._proxy_jump = tuple(proxy_jump)
         self._hostname = hostname
         self.broadcast_calls = 0
+        self.last_request = None
+        self.last_input = None
 
-    def start_broadcast_command(self, request):
+    def start_broadcast_command(self, request, *, input=None):
         self.broadcast_calls += 1
+        self.last_request = request
+        self.last_input = input
         op = OperationSummary(
             operation_id=OperationId("op-vnc-1"),
             kind=OperationKind.BROADCAST_COMMAND,
@@ -365,10 +381,10 @@ class _FakeDaemonClient:
         )
         target = HostCommandResult(
             connection_id=request.connection_ids[0],
-            state=HostCommandState.SUCCEEDED,
-            exit_code=0,
+            state=self._state,
+            exit_code=self._exit_code,
             stdout=self._stdout,
-            stderr="",
+            stderr=self._stderr,
         )
         return BroadcastCommandSummary(operation=op, targets=(target,))
 
@@ -449,6 +465,11 @@ def test_quick_vnc_controller_auto_fallbacks_to_proxyjump_when_direct_rejected()
     vnc.launch()
     assert done_event.wait(timeout=5.0), f"states={states}, toasts={toasts}"
 
+    # Must use short `sh -s` command and pass the POSIX script via stdin input
+    assert client.last_request is not None
+    assert client.last_request.command == "sh -s"
+    assert client.last_input and "SSHPILOT_VNC_PORT=" in client.last_input
+
     # Should have tried direct (hl-t43-vrsVQ1) first, closed it, then opened via hl-t43 -> 192.168.100.68:5900!
     assert len(fake_ctrl.opened) == 2
     assert str(fake_ctrl.opened[0].connection_id) == "hl-t43-vrsVQ1"
@@ -474,3 +495,45 @@ def test_quick_vnc_controller_auto_fallbacks_to_proxyjump_when_direct_rejected()
     vnc.cleanup()
     manager.cleanup_all()
     assert len(fake_ctrl.closed) == 2
+
+
+def test_quick_vnc_surfaces_real_stderr_instead_of_generic_failure_message() -> None:
+    conn = types.SimpleNamespace(
+        id="T19-10",
+        nickname="T19-10",
+        host="T19-10",
+        hostname="86.41.149.10",
+    )
+    registry = SessionForwardRegistry()
+    fake_ctrl = _FakeForwardController()
+    manager = SessionForwardManager(
+        connection=conn,
+        session_id="sess-t19",
+        session_label="T19-10",
+        controller=fake_ctrl,
+        registry=registry,
+        port_probe=lambda _h, _p: None,
+    )
+    client = _FakeDaemonClient(
+        stdout="",
+        stderr="Permission denied (publickey,password).",
+        exit_code=255,
+        state=HostCommandState.FAILED,
+        hostname="86.41.149.10",
+    )
+    toasts: List[str] = []
+    finished = threading.Event()
+    vnc = SessionQuickVncController(
+        connection=conn,
+        session_label="T19-10",
+        client_provider=lambda: client,
+        forward_manager_provider=lambda: manager,
+        on_toast=toasts.append,
+        on_state_changed=lambda busy, _active: (finished.set() if not busy else None),
+        main_runner=lambda fn: fn(),
+        post_main=lambda fn: fn(),
+        flatpak_detector=lambda: False,
+    )
+    vnc.launch()
+    assert finished.wait(timeout=5.0)
+    assert any("Permission denied (publickey,password)." in msg for msg in toasts), toasts

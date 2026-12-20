@@ -127,6 +127,7 @@ ALLOWED: frozenset[tuple[str, str, str]] = frozenset(
         ("session_quick_vnc.py", "vnc.quick_vnc", "DEFAULT_VNC_PORT_START"),
         ("session_quick_vnc.py", "vnc.quick_vnc", "QuickVncRemoteResult"),
         ("session_quick_vnc.py", "vnc.quick_vnc", "build_x11vnc_launch_command"),
+        ("session_quick_vnc.py", "vnc.quick_vnc", "build_x11vnc_script"),
         ("session_quick_vnc.py", "vnc.quick_vnc", "detect_local_vnc_viewer"),
         ("session_quick_vnc.py", "vnc.quick_vnc", "host_which_via_flatpak"),
         ("session_quick_vnc.py", "vnc.quick_vnc", "parse_x11vnc_launch_output"),

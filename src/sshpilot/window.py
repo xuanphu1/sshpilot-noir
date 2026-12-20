@@ -648,7 +648,7 @@ class MainWindow(Adw.ApplicationWindow, WindowBroadcastMixin, WindowSessionMixin
         try:
             from .forward_service_controller import ForwardServiceController
 
-            controller = ForwardServiceController(client, bridge)
+            controller = ForwardServiceController(client, bridge, parent_window=self)
             self._forward_service_controller = controller
             return controller
         except Exception as exc:

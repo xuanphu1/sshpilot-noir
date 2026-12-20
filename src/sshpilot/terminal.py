@@ -1070,6 +1070,7 @@ class TerminalWidget(Gtk.Box):
                 client_provider=_get_client,
                 forward_manager_provider=_get_forward_manager,
                 config_provider=_get_config,
+                window_provider=self._resolve_main_window,
                 on_toast=self._show_session_toast,
                 on_state_changed=_on_state_changed,
                 on_open_forward_panel=self.open_session_port_forwarding_panel,

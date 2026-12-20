@@ -60,15 +60,17 @@ class NativeSshCommandRunner:
         on_output=None,
         input_data=None,
     ):
-        process = subprocess.Popen(
-            tuple(argv),
-            env=dict(environment),
-            shell=False,
-            stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if policy.capture_stdout else subprocess.DEVNULL,
-            stderr=subprocess.PIPE if policy.capture_stderr else subprocess.DEVNULL,
-            bufsize=0,
-        )
+        popen_kwargs = {
+            "env": dict(environment),
+            "shell": False,
+            "stdin": subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+            "stdout": subprocess.PIPE if policy.capture_stdout else subprocess.DEVNULL,
+            "stderr": subprocess.PIPE if policy.capture_stderr else subprocess.DEVNULL,
+            "bufsize": 0,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        process = subprocess.Popen(tuple(argv), **popen_kwargs)
         if on_process:
             on_process(process)
         if input_data is not None and process.stdin is not None:

@@ -16,7 +16,7 @@ from typing import Callable, Dict, Optional
 from .api.capabilities import Capability
 from .api.errors import SshPilotError
 from .api.events import EventType
-from .api.models.common import ForwardId
+from .api.models.common import ForwardId, SessionId
 from .api.models.operations import (
     CloseForwardRequest,
     ForwardState,
@@ -47,7 +47,7 @@ class _ForwardWatch:
 class ForwardServiceController:
     """Bridge-backed controller for opening, tracking, and closing forwards."""
 
-    def __init__(self, client, bridge) -> None:
+    def __init__(self, client, bridge, *, parent_window=None) -> None:
         missing = daemon_forward_capabilities_missing(client)
         if missing:
             raise RuntimeError(
@@ -55,7 +55,9 @@ class ForwardServiceController:
             )
         self._client = client
         self._bridge = bridge
+        self._parent_window = parent_window
         self._watchers: Dict[ForwardId, _ForwardWatch] = {}
+        self._interaction_dialogs: Dict[ForwardId, object] = {}
         self._event_subscription = None
         self._closed = False
 
@@ -98,6 +100,8 @@ class ForwardServiceController:
             if self._closed:
                 return
             self._watchers[summary.id] = _ForwardWatch(on_state_changed, on_closed)
+            if summary.state not in _TERMINAL_FORWARD_STATES and summary.state is not ForwardState.ACTIVE:
+                self._attach_interaction_dialog(summary.id)
             self._ensure_subscription()
             self._deliver(summary)
 
@@ -141,8 +145,33 @@ class ForwardServiceController:
         if self._closed:
             return
         self._closed = True
+        for fid in list(self._interaction_dialogs):
+            self._close_interaction_dialog(fid)
         self._watchers.clear()
         self._unsubscribe_events()
+
+    def _attach_interaction_dialog(self, forward_id: ForwardId) -> None:
+        if self._parent_window is None or forward_id in self._interaction_dialogs:
+            return
+        try:
+            from .daemon_interaction_dialogs import DaemonInteractionDialogs
+
+            dialogs = DaemonInteractionDialogs(
+                self._client, self._bridge, self._parent_window
+            )
+            dialogs.set_session(SessionId(str(forward_id)))
+            self._interaction_dialogs[forward_id] = dialogs
+        except Exception:
+            logger.debug("Forward interaction presenter unavailable", exc_info=True)
+
+    def _close_interaction_dialog(self, forward_id: ForwardId) -> None:
+        dialogs = self._interaction_dialogs.pop(forward_id, None)
+        if dialogs is None:
+            return
+        try:
+            dialogs.close()
+        except Exception:
+            logger.debug("Forward interaction presenter close failed", exc_info=True)
 
     # -- events ------------------------------------------------------
     def _ensure_subscription(self) -> None:
@@ -189,11 +218,15 @@ class ForwardServiceController:
         if watch is None:
             return
         if summary.state in _TERMINAL_FORWARD_STATES:
+            self._close_interaction_dialog(summary.id)
             self._watchers.pop(summary.id, None)
             if watch.on_closed is not None:
                 watch.on_closed(summary)
-        elif watch.on_state_changed is not None:
-            watch.on_state_changed(summary)
+        else:
+            if summary.state is ForwardState.ACTIVE:
+                self._close_interaction_dialog(summary.id)
+            if watch.on_state_changed is not None:
+                watch.on_state_changed(summary)
 
     def _submit(
         self,
